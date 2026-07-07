@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Holst MCP server: read & write to Holst.so boards via local desktop CDP.
-// Requires Holst desktop running with --remote-debugging-port=9222 and user logged in.
+// Holst MCP server: read & write to Holst.so boards via a persistent Chromium profile.
+// On first use, Chromium opens visibly so the user can log in; the profile keeps the session.
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';

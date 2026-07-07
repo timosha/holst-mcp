@@ -1,6 +1,6 @@
-// Holst-specific helpers: pick the right tab, run /gapi/* with bearer, dump yDoc, etc.
+// Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
-import { openHolstSession, listTabs } from './cdp.js';
+import { openHolstSession } from './cdp.js';
 
 /**
  * Eval inside the page: extract auth token from localStorage and run an authenticated fetch
@@ -8,9 +8,14 @@ import { openHolstSession, listTabs } from './cdp.js';
  */
 async function gapiInPage(session, url) {
   const expr = `(async () => {
-    const auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
+    let auth = {};
+    try {
+      auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
+    } catch (e) {
+      return { __error: 'invalid JSON in localStorage[social-auth-store]' };
+    }
     const token = auth.token;
-    if (!token) return { __error: 'no auth token in localStorage[social-auth-store]' };
+    if (!token) return { __error: "Holst is not authenticated: no token in localStorage['social-auth-store'].token" };
     const headers = { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' };
     const r = await fetch(${JSON.stringify(url)}, { credentials: 'include', headers });
     const ct = r.headers.get('content-type') || '';
@@ -24,33 +29,14 @@ async function gapiInPage(session, url) {
 }
 
 /**
- * Try to find a tab already showing the requested boardId. Falls back to any holst tab,
- * then navigates to the board URL.
+ * Open the requested board in the persistent Chromium profile and wait for Yjs.
  */
 async function getBoardSession(boardId) {
-  const tabs = await listTabs();
-  const boardTab = tabs.find(
-    (t) => t.type === 'page' && t.url && t.url.includes(`board/${boardId}`)
-  );
-  if (boardTab) {
-    const { session } = await openHolstSession({
-      tabPredicate: (t) => t.url.includes(`board/${boardId}`),
-    });
-    return session;
-  }
-  // Take any holst tab and navigate it to the board.
-  const { session } = await openHolstSession();
-  await session.send('Page.navigate', { url: `https://app.holst.so/board/${boardId}` });
-  // Wait for page to load (best-effort).
-  await new Promise((r) => setTimeout(r, 4000));
-  // Wait for ds.yPersistence.yDoc to appear.
-  for (let i = 0; i < 30; i++) {
-    const ready = await session.evaluate(
-      `(() => { try { return !!window.ds?.yPersistence?.yDoc?.share; } catch (e) { return false; } })()`
-    );
-    if (ready) break;
-    await new Promise((r) => setTimeout(r, 1000));
-  }
+  const { session } = await openHolstSession({
+    path: `/board/${boardId}`,
+    waitForBoard: true,
+    boardId,
+  });
   return session;
 }
 
@@ -79,7 +65,7 @@ export async function listBoards() {
       workspaces: trees,
     };
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -102,7 +88,7 @@ export async function getBoardContent(boardId) {
     if (yjson?.__error) throw new Error(yjson.__error);
     return { meta, content: yjson };
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -263,7 +249,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
     if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -307,7 +293,7 @@ export async function updateText(boardId, objectId, text) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -337,7 +323,7 @@ export async function deleteObject(boardId, objectId) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -405,7 +391,7 @@ export async function addShape(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -454,7 +440,7 @@ export async function addSimpleText(boardId, { text, x, y }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -526,7 +512,7 @@ export async function addArrow(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -554,7 +540,7 @@ export async function moveObject(boardId, objectId, { x, y }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -583,7 +569,7 @@ export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -639,7 +625,7 @@ export async function addFrame(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -693,7 +679,7 @@ export async function addStamp(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -722,7 +708,7 @@ export async function resizeObject(boardId, objectId, { width, height }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    session.close();
+    await session.close();
   }
 }
 
@@ -731,6 +717,6 @@ export async function whoAmI() {
   try {
     return await gapiInPage(session, '/gapi/current_user');
   } finally {
-    session.close();
+    await session.close();
   }
 }
