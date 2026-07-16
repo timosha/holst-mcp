@@ -15,6 +15,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
 const BOARD_ID = process.env.HOLST_TEST_BOARD_ID;
+const WORKSPACE_ID = process.env.HOLST_TEST_WORKSPACE_ID;
 const PROFILE_DIR = process.env.HOLST_BROWSER_USER_DATA_DIR || '~/.holst-mcp/chromium-profile';
 
 const shouldRun = !!BOARD_ID;
@@ -182,6 +183,78 @@ describe('holst_search_text', skip, () => {
       'ZZZZZZ_NONEXISTENT_TEXT_ZZZZZ'
     );
     assert.deepEqual(results, []);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// create_board
+// ---------------------------------------------------------------------------
+
+describe('holst_create_board', skip, () => {
+  it('creates a board in a specified workspace', async () => {
+    const skipWs = { skip: !WORKSPACE_ID ? 'Set HOLST_TEST_WORKSPACE_ID to test createBoard with workspaceId' : undefined };
+    if (!WORKSPACE_ID) return;
+
+    const result = await timed('create_board (with workspaceId)', () =>
+      holst.createBoard({ name: 'MCP Test ' + Date.now(), workspaceId: WORKSPACE_ID })
+    )();
+
+    assert.ok(result.ok, 'createBoard returns ok');
+    assert.ok(result.board, 'returns board metadata');
+    assert.ok(result.board.id, 'board has id');
+    assert.equal(result.board.type, 'board');
+    assert.equal(result.board.parent_id, WORKSPACE_ID);
+    assert.equal(result.board.parent_type, 'workspace');
+  });
+
+  it('creates a board with default name when name omitted', async () => {
+    const skipWs = { skip: !WORKSPACE_ID ? 'Set HOLST_TEST_WORKSPACE_ID' : undefined };
+    if (!WORKSPACE_ID) return;
+
+    const result = await holst.createBoard({ workspaceId: WORKSPACE_ID });
+
+    assert.ok(result.ok);
+    assert.ok(result.board.id);
+    assert.ok(result.board.name, 'board has a name (even if default)');
+  });
+
+  it('auto-detects workspace when workspaceId omitted', async () => {
+    // This should work if the user has any workspace with admin/member role
+    const result = await timed('create_board (auto workspace)', () =>
+      holst.createBoard({ name: 'MCP Auto WS Test ' + Date.now() })
+    )();
+
+    assert.ok(result.ok, 'createBoard returns ok');
+    assert.ok(result.board, 'returns board metadata');
+    assert.ok(result.board.id, 'board has id');
+    assert.ok(result.board.workspace_id, 'board has workspace_id');
+  });
+
+  it('created board appears in list_boards', async () => {
+    const boardName = 'MCP Listback Test ' + Date.now();
+    const createResult = await holst.createBoard({
+      name: boardName,
+      workspaceId: WORKSPACE_ID,
+    });
+    if (!createResult?.ok) return; // skip if no workspace
+
+    const boardId = createResult.board.id;
+
+    // List boards and find the newly created one
+    const list = await holst.listBoards();
+
+    // Search through all workspace trees for our board ID
+    let found = false;
+    for (const ws of list.workspaces) {
+      if (!ws.tree) continue;
+      const treeStr = JSON.stringify(ws.tree);
+      if (treeStr.includes(boardId)) {
+        found = true;
+        break;
+      }
+    }
+
+    assert.ok(found, `created board ${boardId} found in list_boards`);
   });
 });
 

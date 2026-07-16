@@ -1,5 +1,6 @@
 // Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
+import { randomUUID } from 'node:crypto';
 import { browserManager } from './cdp.js';
 import {
   createBoardCache,
@@ -651,6 +652,80 @@ export async function resizeObject(boardId, objectId, { width, height }) {
     );
     if (result?.__error) throw new Error(result.__error);
     return result;
+  } finally {
+    await session.release();
+  }
+}
+
+/**
+ * Create a new board (channel) in a workspace.
+ * Uses POST /gapi/channel/create with { name, type: 'board', parent_id, parent_type: 'workspace' }.
+ * Returns the new board metadata including its id.
+ */
+export async function createBoard({ name = 'Без названия', workspaceId, parentId, parentType = 'workspace' }) {
+  const session = await browserManager.getSession();
+  try {
+    // If no workspaceId provided, get the browser session's first workspace where user is admin/member.
+    let wsId = workspaceId || parentId;
+    if (!wsId) {
+      const me = await gapiInPage(session, '/gapi/current_user');
+      // Find first workspace where user has admin or member role
+      const wsUsers = me?.workspace_users || [];
+      const workspaces = me?.workspaces || [];
+      const eligible = wsUsers.find(wsu => {
+        if (wsu.role !== 'admin' && wsu.role !== 'member') return false;
+        return workspaces.some(w => w.id === wsu.workspace_id);
+      });
+      wsId = eligible?.workspace_id;
+      if (!wsId) wsId = workspaces?.[0]?.id;
+      if (!wsId) throw new Error('No workspace available. Provide workspaceId.');
+    }
+
+    // The Holst client generates a UUID locally; the server accepts it as the channel id.
+    const body = {
+      id: randomUUID(),
+      name,
+      type: 'board',
+      parent_id: wsId,
+      parent_type: parentType,
+    };
+
+    const result = await session.evaluate(
+      `(async () => {
+        let auth = {};
+        try {
+          auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
+        } catch (e) {
+          return { __error: 'invalid JSON in localStorage[social-auth-store]' };
+        }
+        const token = auth.token;
+        if (!token) return { __error: "Holst is not authenticated: no token in localStorage['social-auth-store'].token" };
+        const headers = {
+          'Authorization': 'Bearer ' + token,
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+        };
+        const body = ${JSON.stringify(body)};
+        const r = await fetch('/gapi/channel/create', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(body),
+        });
+        const ct = r.headers.get('content-type') || '';
+        let respBody = ct.includes('json') ? await r.json() : await r.text();
+        return { __status: r.status, __body: respBody };
+      })()`,
+      { awaitPromise: true }
+    );
+
+    if (result?.__error) throw new Error(result.__error);
+    if (result?.__status >= 400) {
+      throw new Error(`Holst API ${result.__status}: ${typeof result.__body === 'string' ? result.__body.slice(0, 300) : JSON.stringify(result.__body).slice(0, 300)}`);
+    }
+
+    const board = result?.__body;
+    return { ok: true, board };
   } finally {
     await session.release();
   }

@@ -25,6 +25,7 @@ import {
   moveObject,
   setColor,
   resizeObject,
+  createBoard,
   whoAmI,
 } from './holst.js';
 
@@ -45,6 +46,19 @@ const TOOLS = [
     description:
       'Список всех досок и папок, доступных пользователю. Возвращает: пользователь, recent boards, и для каждого workspace — дерево досок/папок.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'holst_create_board',
+    description:
+      'Создать новую доску (board/channel) в workspace. Возвращает метаданные созданной доски включая id. По умолчанию создаёт в первом доступном workspace, если не указан workspaceId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Название доски (по умолчанию "Без названия")', default: 'Без названия' },
+        workspaceId: { type: 'string', description: 'UUID workspace, где создать доску. Если не указан — используется первый доступный workspace.' },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'holst_get_board_content',
@@ -295,6 +309,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         break;
       case 'holst_list_boards':
         result = await listBoards();
+        break;
+      case 'holst_create_board':
+        result = await createBoard(args);
         break;
       case 'holst_get_board_content':
         result = await getBoardContent(args.boardId);
