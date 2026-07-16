@@ -58,7 +58,7 @@ async function createContext(config) {
 
   try {
     return await playwright.chromium.launchPersistentContext(config.browserUserDataDir, {
-      headless: false,
+      headless: config.browserHeadless ?? false,
       executablePath: config.browserExecutablePath,
       viewport: DEFAULT_VIEWPORT,
       ignoreDefaultArgs: ['--enable-automation'],

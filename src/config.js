@@ -38,6 +38,7 @@ export function getHolstConfig() {
     browserUserDataDir: process.env.HOLST_BROWSER_USER_DATA_DIR || DEFAULT_BROWSER_USER_DATA_DIR,
     browserTimeoutMs: readPositiveIntEnv('HOLST_BROWSER_TIMEOUT_MS', DEFAULT_BROWSER_TIMEOUT_MS),
     browserExecutablePath: process.env.HOLST_BROWSER_EXECUTABLE_PATH || undefined,
+    browserHeadless: process.env.HOLST_BROWSER_HEADLESS === 'true' || process.env.HOLST_BROWSER_HEADLESS === '1',
   };
 }
 
