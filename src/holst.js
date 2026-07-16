@@ -1,6 +1,23 @@
 // Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
-import { openHolstSession } from './cdp.js';
+import { browserManager } from './cdp.js';
+import {
+  createBoardCache,
+  buildBoardSummary,
+  searchInBoardContent,
+} from './logic.js';
+
+// -- board content cache ----------------------------------------------------
+
+const boardCache = createBoardCache();
+
+function invalidateBoardCache(boardId) {
+  boardCache.invalidate(boardId);
+}
+
+function getCachedBoard(boardId) {
+  return boardCache.get(boardId);
+}
 
 /**
  * Eval inside the page: extract auth token from localStorage and run an authenticated fetch
@@ -32,12 +49,11 @@ async function gapiInPage(session, url) {
  * Open the requested board in the persistent Chromium profile and wait for Yjs.
  */
 async function getBoardSession(boardId) {
-  const { session } = await openHolstSession({
+  return await browserManager.getSession({
     path: `/board/${boardId}`,
     waitForBoard: true,
     boardId,
   });
-  return session;
 }
 
 /**
@@ -45,7 +61,7 @@ async function getBoardSession(boardId) {
  * Combines /gapi/recent/channels with /gapi/workspace/{id}/tree per workspace.
  */
 export async function listBoards() {
-  const { session } = await openHolstSession();
+  const session = await browserManager.getSession();
   try {
     const me = await gapiInPage(session, '/gapi/current_user');
     const workspaces = me?.workspaces || [];
@@ -65,7 +81,7 @@ export async function listBoards() {
       workspaces: trees,
     };
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -74,6 +90,9 @@ export async function listBoards() {
  * { documents: { docId: text }, objects: { oid: { type, position, documentId, ... } }, ... }
  */
 export async function getBoardContent(boardId) {
+  const cached = getCachedBoard(boardId);
+  if (cached) return { meta: cached.meta, content: cached.content };
+
   const session = await getBoardSession(boardId);
   try {
     const meta = await gapiInPage(session, `/gapi/channel/${boardId}`).catch(() => null);
@@ -86,9 +105,11 @@ export async function getBoardContent(boardId) {
       })()`
     );
     if (yjson?.__error) throw new Error(yjson.__error);
-    return { meta, content: yjson };
+    const result = { meta, content: yjson };
+    boardCache.set(boardId, meta, yjson);
+    return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -98,79 +119,7 @@ export async function getBoardContent(boardId) {
  */
 export async function getBoardSummary(boardId) {
   const { meta, content } = await getBoardContent(boardId);
-  const docs = content.documents || {};
-  const objs = content.objects || {};
-  const stripTags = (s) => (s ? String(s).replace(/<[^>]+>/g, '').trim() : '');
-  const text = (did) => stripTags(docs[did]);
-  const items = [];
-  for (const [oid, obj] of Object.entries(objs)) {
-    items.push({
-      id: oid,
-      type: obj.type,
-      x: obj.position?.x ?? 0,
-      y: obj.position?.y ?? 0,
-      w: obj.width ?? 0,
-      h: obj.height ?? 0,
-      text: text(obj.documentId),
-      shapeType: obj.shapeType,
-    });
-  }
-  const sections = items.filter((it) => it.type === 'shape' && it.text);
-  const stickers = items.filter((it) => (it.type === 'sticker' || it.type === 'simple-text') && it.text);
-  function nearestSection(it) {
-    let best = null,
-      bestD = Infinity;
-    for (const sec of sections) {
-      const dx = Math.abs(sec.x - it.x);
-      const dy = it.y - sec.y;
-      if (dy < -50 || dy > 800 || dx > 600) continue;
-      const d = Math.hypot(dx, Math.max(dy - 50, 0) * 0.6);
-      if (d < bestD) {
-        bestD = d;
-        best = sec;
-      }
-    }
-    return best;
-  }
-  const groups = new Map();
-  const orphans = [];
-  for (const st of stickers) {
-    const sec = nearestSection(st);
-    if (sec) {
-      if (!groups.has(sec.id)) groups.set(sec.id, []);
-      groups.get(sec.id).push(st);
-    } else {
-      orphans.push(st);
-    }
-  }
-  sections.sort((a, b) => Math.round(a.y / 200) - Math.round(b.y / 200) || a.x - b.x);
-  const out = [];
-  out.push(`# Доска «${meta?.name ?? boardId}»`);
-  out.push('');
-  out.push(
-    `**Объектов:** ${items.length} (стикеров: ${stickers.filter((s) => s.type === 'sticker').length}, секций: ${sections.length}, текстовых меток: ${stickers.filter((s) => s.type === 'simple-text').length}, стрелок: ${items.filter((i) => i.type === 'arrow').length})`
-  );
-  out.push('');
-  for (const sec of sections) {
-    out.push(`## ${sec.text}`);
-    out.push(`_x=${Math.round(sec.x)}, y=${Math.round(sec.y)}_`);
-    out.push('');
-    const children = groups.get(sec.id) || [];
-    children.sort(
-      (a, b) => Math.round(a.y / 100) - Math.round(b.y / 100) || a.x - b.x
-    );
-    if (!children.length) out.push('_(нет вложенных стикеров)_');
-    for (const c of children) {
-      out.push(`- **[${c.type}]** ${c.text}`);
-    }
-    out.push('');
-  }
-  if (orphans.length) {
-    out.push('## ⚠ Не отнесённые к секциям');
-    for (const c of orphans) out.push(`- **[${c.type}]** _x=${Math.round(c.x)},y=${Math.round(c.y)}_  ${c.text}`);
-    out.push('');
-  }
-  return { meta, summary: out.join('\n') };
+  return buildBoardSummary(meta, content, boardId);
 }
 
 /**
@@ -179,23 +128,7 @@ export async function getBoardSummary(boardId) {
  */
 export async function searchBoardText(boardId, query) {
   const { content } = await getBoardContent(boardId);
-  const q = String(query).toLowerCase();
-  const docs = content.documents || {};
-  const objs = content.objects || {};
-  const matches = [];
-  for (const [oid, obj] of Object.entries(objs)) {
-    const text = String(docs[obj.documentId] || '').replace(/<[^>]+>/g, '');
-    if (text.toLowerCase().includes(q)) {
-      matches.push({
-        id: oid,
-        type: obj.type,
-        x: obj.position?.x ?? 0,
-        y: obj.position?.y ?? 0,
-        text: text.length > 300 ? text.slice(0, 300) + '...' : text,
-      });
-    }
-  }
-  return matches;
+  return searchInBoardContent(content, query);
 }
 
 /**
@@ -204,6 +137,7 @@ export async function searchBoardText(boardId, query) {
  * Coordinates are absolute board coords; default size 192x192.
  */
 export async function addSticker(boardId, { text, x, y, width = 192, height = 192, color = 'yellow' }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -249,7 +183,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
     if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -258,6 +192,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
  * Looks up the object's documentId and rewrites that document.
  */
 export async function updateText(boardId, objectId, text) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -293,7 +228,7 @@ export async function updateText(boardId, objectId, text) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -301,6 +236,7 @@ export async function updateText(boardId, objectId, text) {
  * Delete an object from the board. Also clears its document if exclusive.
  */
 export async function deleteObject(boardId, objectId) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -323,7 +259,7 @@ export async function deleteObject(boardId, objectId) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -343,6 +279,7 @@ export async function addShape(boardId, {
   strokeWidth = 2,
   fixedSize = true,
 }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -391,7 +328,7 @@ export async function addShape(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -399,6 +336,7 @@ export async function addShape(boardId, {
  * Add a simple-text label (typed via T in UI). Sized automatically by content.
  */
 export async function addSimpleText(boardId, { text, x, y }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -440,7 +378,7 @@ export async function addSimpleText(boardId, { text, x, y }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -455,6 +393,7 @@ export async function addArrow(boardId, {
   arrowType = 'elbow',  // 'elbow' | 'straight' | 'curved'
   strokeColor = 'gray10',
 }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -512,7 +451,7 @@ export async function addArrow(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -520,6 +459,7 @@ export async function addArrow(boardId, {
  * Move an existing object to new coordinates.
  */
 export async function moveObject(boardId, objectId, { x, y }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -540,7 +480,7 @@ export async function moveObject(boardId, objectId, { x, y }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -548,6 +488,7 @@ export async function moveObject(boardId, objectId, { x, y }) {
  * Set fill / stroke color on an object that supports it (shape, sticker, arrow).
  */
 export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -569,7 +510,7 @@ export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -585,6 +526,7 @@ export async function addFrame(boardId, {
   height = 600,
   fillColor = 'white3',
 }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -625,7 +567,7 @@ export async function addFrame(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -641,6 +583,7 @@ export async function addStamp(boardId, {
   height = 60,
   stampType = 'textStamp',
 }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -679,7 +622,7 @@ export async function addStamp(boardId, {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
@@ -687,6 +630,7 @@ export async function addStamp(boardId, {
  * Resize an object (shape / sticker).
  */
 export async function resizeObject(boardId, objectId, { width, height }) {
+  invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
@@ -708,15 +652,15 @@ export async function resizeObject(boardId, objectId, { width, height }) {
     if (result?.__error) throw new Error(result.__error);
     return result;
   } finally {
-    await session.close();
+    await session.release();
   }
 }
 
 export async function whoAmI() {
-  const { session } = await openHolstSession();
+  const session = await browserManager.getSession();
   try {
     return await gapiInPage(session, '/gapi/current_user');
   } finally {
-    await session.close();
+    await session.release();
   }
 }

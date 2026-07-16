@@ -1,17 +1,22 @@
-// Playwright-backed browser adapter for Holst. Kept as cdp.js to preserve the
-// existing import boundary while removing the Holst.app/CDP-port dependency.
+// Playwright-backed browser adapter for Holst.so.
+// Maintains a persistent Chromium context (BrowserManager singleton) so that
+// repeated tool calls reuse the same browser + page instead of launching a
+// fresh instance every time.
 
 import { mkdirSync } from 'node:fs';
 import { getHolstConfig, buildHolstUrl } from './config.js';
 
 const DEFAULT_VIEWPORT = { width: 1400, height: 900 };
+const IDLE_TIMEOUT_MS = 300_000; // 5 minutes
+
+// ---------------------------------------------------------------------------
+// Profile lock (in-process mutex via promise chain) — used to serialise
+// concurrent getSession() calls that touch the same persistent profile dir.
+// ---------------------------------------------------------------------------
+
 const profileChains = new Map();
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function acquireProfileLock(userDataDir) {
+function acquireProfileLock(userDataDir) {
   const prev = profileChains.get(userDataDir) || Promise.resolve();
   let release;
   const current = new Promise((resolve) => {
@@ -19,13 +24,20 @@ async function acquireProfileLock(userDataDir) {
   });
   const chain = prev.then(() => current, () => current);
   profileChains.set(userDataDir, chain);
-  await prev.catch(() => {});
-  return () => {
+  return prev.catch(() => {}).then(() => () => {
     release();
     if (profileChains.get(userDataDir) === chain) {
       profileChains.delete(userDataDir);
     }
-  };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Low-level helpers
+// ---------------------------------------------------------------------------
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function explainPlaywrightLaunchError(error) {
@@ -111,64 +123,254 @@ async function waitForBoardReady(page, timeoutMs, boardId) {
   );
 }
 
-export class BrowserSession {
-  constructor(context, page, releaseLock) {
-    this.context = context;
-    this.page = page;
-    this.releaseLock = releaseLock;
-    this.closed = false;
+// ---------------------------------------------------------------------------
+// SessionHandle — lightweight wrapper around the persistent page.
+// Calling .release() does NOT close the browser; it signals the caller is
+// done and resets the idle timer.
+// ---------------------------------------------------------------------------
+
+export class SessionHandle {
+  constructor(manager, page) {
+    this._manager = manager;
+    this._page = page;
+    this._released = false;
   }
 
   async evaluate(expression) {
+    if (this._released) throw new Error('SessionHandle already released');
     try {
-      return await this.page.evaluate(expression);
+      return await this._page.evaluate(expression);
     } catch (error) {
+      this._manager._markBroken(error);
       throw new Error(`JS exception: ${error.message}`);
     }
   }
 
   async navigate(url, { waitUntil = 'load', timeout } = {}) {
-    await this.page.goto(url, { waitUntil, timeout });
+    if (this._released) throw new Error('SessionHandle already released');
+    await this._page.goto(url, { waitUntil, timeout });
   }
 
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
-    try {
-      await this.context.close();
-    } finally {
-      this.releaseLock();
-    }
+  async release() {
+    if (this._released) return;
+    this._released = true;
+    this._manager._onSessionReleased();
   }
 }
 
-/**
- * Open a live Holst browser session. The first call opens visible Chromium so
- * the user can complete SSO/login; the persistent profile keeps that session.
- */
-export async function openHolstSession({ path = '/', waitForBoard = false, boardId } = {}) {
-  const config = getHolstConfig();
-  mkdirSync(config.browserUserDataDir, { recursive: true });
-  const releaseLock = await acquireProfileLock(config.browserUserDataDir);
-  let context;
+// Backward-compat alias.
+export const BrowserSession = SessionHandle;
 
-  try {
-    context = await createContext(config);
-    const page = await openFreshPage(context, buildHolstUrl(path), config.browserTimeoutMs);
-    await waitForAuthToken(page, config.browserTimeoutMs);
-    if (waitForBoard) {
-      await waitForBoardReady(page, config.browserTimeoutMs, boardId);
-    }
+// ---------------------------------------------------------------------------
+// BrowserManager — singleton that owns the persistent Chromium context.
+// ---------------------------------------------------------------------------
 
-    return {
-      session: new BrowserSession(context, page, releaseLock),
-      tab: { type: 'page', url: page.url() },
-    };
-  } catch (error) {
-    if (context) {
-      await context.close().catch(() => {});
-    }
-    releaseLock();
-    throw error;
+export class BrowserManager {
+  constructor() {
+    this._context = null;
+    this._page = null;
+    this._currentUrl = null;
+    this._authVerified = false;
+    this._idleTimer = null;
+    this._activeCount = 0;
+    this._broken = false;
+    // Manager-level promise chain to serialise getSession setup.
+    this._setupChain = Promise.resolve();
+    this._processExitRegistered = false;
   }
+
+  /**
+   * Acquire a session handle. The browser is launched lazily on the first
+   * call and reused thereafter. Navigation only happens when the requested
+   * path differs from the current URL.
+   *
+   * Concurrent getSession() calls are serialised: only one launch/navigation
+   * runs at a time. The profile lock is held only during setup (launch +
+   * navigate + auth/board waits), then released — evaluate() calls on the
+   * shared page are naturally queued by Playwright.
+   *
+   * @param {{path?: string, waitForBoard?: boolean, boardId?: string}} opts
+   * @returns {Promise<SessionHandle>}
+   */
+  async getSession({ path = '/', waitForBoard = false, boardId } = {}) {
+    this._cancelIdleTimer();
+
+    // Serialise setup via a promise chain. Each call appends itself and
+    // awaits the previous one, ensuring only one launch/navigation at a time.
+    let setupDone;
+    const prevChain = this._setupChain;
+    this._setupChain = new Promise((resolve) => {
+      setupDone = resolve;
+    });
+    await prevChain;
+
+    const config = getHolstConfig();
+    const releaseLock = await acquireProfileLock(config.browserUserDataDir);
+
+    try {
+      // If the browser is broken or not running, reset and relaunch.
+      if (this._broken || !this._context || !this._page) {
+        await this._destroyContext();
+        this._broken = false;
+      }
+
+      if (!this._context) {
+        // Fresh launch.
+        mkdirSync(config.browserUserDataDir, { recursive: true });
+        this._context = await createContext(config);
+        this._registerContextCleanup();
+
+        const url = buildHolstUrl(path);
+        this._page = await openFreshPage(this._context, url, config.browserTimeoutMs);
+        this._currentUrl = url;
+
+        // Auth wait only on first ever launch.
+        if (!this._authVerified) {
+          await waitForAuthToken(this._page, config.browserTimeoutMs);
+          this._authVerified = true;
+        }
+      } else {
+        // Browser already running — navigate if path differs.
+        const targetUrl = buildHolstUrl(path);
+        if (this._currentUrl !== targetUrl) {
+          await this._navigateTo(targetUrl);
+        }
+      }
+
+      // Board readiness is always checked (even on reuse) when requested.
+      if (waitForBoard) {
+        await waitForBoardReady(this._page, config.browserTimeoutMs, boardId);
+      }
+
+      this._activeCount++;
+      return new SessionHandle(this, this._page);
+    } catch (error) {
+      this._broken = true;
+      throw error;
+    } finally {
+      releaseLock();
+      setupDone();
+    }
+  }
+
+  // -- internal: navigate ---------------------------------------------------
+
+  async _navigateTo(url) {
+    const config = getHolstConfig();
+    await this._page.goto(url, { waitUntil: 'load', timeout: config.browserTimeoutMs });
+    try {
+      await this._page.waitForLoadState('networkidle', {
+        timeout: Math.min(25_000, Math.max(5_000, config.browserTimeoutMs)),
+      });
+    } catch {
+      // SPA may keep long-lived connections.
+    }
+    this._currentUrl = url;
+  }
+
+  // -- internal: lifecycle / idle ------------------------------------------
+
+  _onSessionReleased() {
+    this._activeCount = Math.max(0, this._activeCount - 1);
+    if (this._activeCount === 0) {
+      this._startIdleTimer();
+    }
+  }
+
+  _startIdleTimer() {
+    this._cancelIdleTimer();
+    this._idleTimer = setTimeout(() => {
+      this._idleTimer = null;
+      if (this._activeCount === 0) {
+        this._destroyContext().catch(() => {});
+      }
+    }, IDLE_TIMEOUT_MS);
+    // Don't keep the process alive just for the idle timer.
+    if (this._idleTimer && typeof this._idleTimer.unref === 'function') {
+      this._idleTimer.unref();
+    }
+  }
+
+  _cancelIdleTimer() {
+    if (this._idleTimer) {
+      clearTimeout(this._idleTimer);
+      this._idleTimer = null;
+    }
+  }
+
+  async _destroyContext() {
+    this._cancelIdleTimer();
+    const ctx = this._context;
+    this._context = null;
+    this._page = null;
+    this._currentUrl = null;
+    // Keep _authVerified true — the persistent profile retains the session,
+    // so we don't need to wait for auth again on relaunch.
+    if (ctx) {
+      await ctx.close().catch(() => {});
+    }
+  }
+
+  _markBroken(error) {
+    const text = String(error?.message || error);
+    if (
+      text.includes('Target closed') ||
+      text.includes('Browser closed') ||
+      text.includes('Page closed') ||
+      text.includes('Target page, context or browser has been closed') ||
+      text.includes('Connection closed')
+    ) {
+      this._broken = true;
+    }
+  }
+
+  // -- internal: process cleanup ------------------------------------------
+
+  _registerContextCleanup() {
+    if (this._processExitRegistered) return;
+    this._processExitRegistered = true;
+
+    const cleanup = () => {
+      if (this._context) {
+        this._context.close().catch(() => {});
+      }
+    };
+
+    process.on('beforeExit', cleanup);
+    process.on('exit', () => {
+      if (this._context) {
+        try {
+          this._context.close();
+        } catch {}
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Singleton instance
+// ---------------------------------------------------------------------------
+
+export const browserManager = new BrowserManager();
+
+// ---------------------------------------------------------------------------
+// Backward-compatible wrapper: openHolstSession()
+// Returns { session, tab } where session supports .evaluate(), .navigate(),
+// and .close() (alias of .release()).
+// ---------------------------------------------------------------------------
+
+export async function openHolstSession({ path = '/', waitForBoard = false, boardId } = {}) {
+  const handle = await browserManager.getSession({ path, waitForBoard, boardId });
+
+  const session = {
+    evaluate: (expr) => handle.evaluate(expr),
+    navigate: (url, opts) => handle.navigate(url, opts),
+    close: () => handle.release(),
+    _handle: handle,
+  };
+
+  return {
+    session,
+    tab: { type: 'page', url: browserManager._currentUrl },
+  };
 }
