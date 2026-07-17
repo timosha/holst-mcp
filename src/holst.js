@@ -76,6 +76,126 @@ function getCachedBoard(boardId) {
 }
 
 /**
+ * After mutating the Yjs doc, force the WebSocket provider to sync changes
+ * to the server and wait until all changes are confirmed synced.
+ *
+ * Uses Holst's yPersistence API:
+ *   - forceSync() — forces the WS provider to send pending updates
+ *   - hasUnsyncedChanges$ — observable, true when there are unsynced changes
+ *   - flushAllThrottledUpdates() — flushes any throttled backendService updates
+ */
+async function waitForYjsSync(session) {
+  // 1. Flush any throttled updates from backendService
+  await session.evaluate(
+    `(() => {
+      const ds = window.ds;
+      if (!ds?.backendService?.flushAllThrottledUpdates) return;
+      ds.backendService.flushAllThrottledUpdates();
+    })()`
+  );
+
+  // 2. Force the Yjs WebSocket provider to sync
+  await session.evaluate(
+    `(() => {
+      const yp = window.ds?.yPersistence;
+      if (!yp) return;
+      // forceSync is available on yPersistence
+      if (typeof yp.forceSync === 'function') yp.forceSync();
+    })()`
+  );
+
+  // 3. Poll hasUnsyncedChanges until false (or timeout)
+  const deadline = Date.now() + 5000;
+  let synced = false;
+  while (Date.now() < deadline) {
+    const hasUnsynced = await session.evaluate(
+      `(() => {
+        const yp = window.ds?.yPersistence;
+        if (!yp) return false;
+        // hasUnsyncedChanges$ is an observable — read its current value
+        if (yp._hasUnsyncedChanges$ !== undefined) return yp._hasUnsyncedChanges$;
+        if (yp.hasUnsyncedChanges$ !== undefined) {
+          // If it's a function (getter), call it; if it has .get(), use that
+          const val = typeof yp.hasUnsyncedChanges$ === 'function' 
+            ? yp.hasUnsyncedChanges$() 
+            : yp.hasUnsyncedChanges$;
+          return typeof val === 'object' && val !== null 
+            ? (val.get ? val.get() : true) 
+            : val;
+        }
+        return false;
+      })()`
+    );
+    if (!hasUnsynced) {
+      synced = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  return synced;
+}
+
+/**
+ * Set text on a document by documentId.
+ *
+ * Uses Holst's singleDocumentStore.createFromString() — the same API the
+ * Holst UI uses internally. This is critical: the document type (rB) is a
+ * custom ProseMirror-based Yjs type, NOT a standard Y.Text. Direct Yjs
+ * mutations (insert/delete) on this type do NOT sync to the server.
+ * createFromString() properly creates the document content through the
+ * editor framework, ensuring changes are tracked and synced.
+ *
+ * For updates (replace=true), the old document is deleted from the Yjs map
+ * first, because createFromString() appends to existing content rather than
+ * replacing it.
+ *
+ * Note: backendService.add() creates the object with a documentId, but the
+ * document itself is created asynchronously. We wait for it to appear, then
+ * call createFromString() to set its content.
+ */
+async function setDocumentText(session, docId, text, { replace = false } = {}) {
+  // Wait for the document to be created by backendService.add() (async)
+  const deadline = Date.now() + 5000;
+  let docExists = false;
+  while (Date.now() < deadline) {
+    docExists = await session.evaluate(
+      `(() => {
+        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+        return yDocs.has(${JSON.stringify(docId)});
+      })()`
+    );
+    if (docExists) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  // For updates: delete the old document so createFromString creates fresh
+  if (replace) {
+    await session.evaluate(
+      `(() => {
+        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+        yDocs.delete(${JSON.stringify(docId)});
+      })()`
+    );
+    // Wait for deletion to process
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  // Use singleDocumentStore.createFromString() — the proper Holst API
+  const result = await session.evaluate(
+    `(() => {
+      try {
+        const sds = window.ds.store.objectBuilder.singleDocumentStore;
+        sds.createFromString(${JSON.stringify(docId)}, ${JSON.stringify(text)});
+        return { ok: true };
+      } catch (e) { return { __error: String(e), stack: e.stack }; }
+    })()`
+  );
+  if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
+  return result;
+}
+
+/**
  * Eval inside the page: extract auth token from localStorage and run an authenticated fetch
  * against an /gapi/* endpoint. Returns parsed JSON or text.
  */
@@ -196,14 +316,12 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Step 1: Create the object (backendService.add() creates an empty document)
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
           const objs = getObjectsAccessor();
-          const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
           const fields = {
@@ -218,15 +336,18 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             updated: null,
             parentId: null,
           };
-          const yText = new Yjs.Text();
-          yText.insert(0, ${JSON.stringify(text)});
-          yDocs.set(newDocId, yText);
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
+
+    // Step 2: Set text in a SEPARATE evaluate call — this ensures the text
+    // mutation happens AFTER backendService.add() has finished creating the
+    // empty document, so our mutation isn't overwritten.
+    await setDocumentText(session, result.documentId, text);
+    await waitForYjsSync(session);
     return result;
   } finally {
     await session.release();
@@ -241,31 +362,25 @@ export async function updateText(boardId, objectId, text) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Step 1: Look up the object's documentId
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
           const objs = getObjectsAccessor();
-          const yDocs = yDoc.getMap('documents');
           const docId = objs.getDocId(${JSON.stringify(objectId)});
           if (!docId) return { __error: 'object not found or has no documentId: ' + ${JSON.stringify(objectId)} };
-          const yText = yDocs.get(docId);
-          if (yText && typeof yText.delete === 'function' && typeof yText.insert === 'function') {
-            if (yText.length > 0) yText.delete(0, yText.length);
-            yText.insert(0, ${JSON.stringify(text)});
-          } else {
-            const fresh = new Yjs.Text();
-            fresh.insert(0, ${JSON.stringify(text)});
-            yDocs.set(docId, fresh);
-          }
           objs.update(${JSON.stringify(objectId)}, { updated: { a: 0, t: Date.now() } });
           return { ok: true, id: ${JSON.stringify(objectId)}, documentId: docId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+
+    // Step 2: Set text using singleDocumentStore.createFromString()
+    // Use replace=true to delete old content first (createFromString appends otherwise)
+    await setDocumentText(session, result.documentId, text, { replace: true });
+    await waitForYjsSync(session);
     return result;
   } finally {
     await session.release();
@@ -319,14 +434,12 @@ export async function addShape(boardId, {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Step 1: Create the object
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
           const objs = getObjectsAccessor();
-          const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
           const fields = {
@@ -345,15 +458,16 @@ export async function addShape(boardId, {
             updated: null,
             parentId: null,
           };
-          const yText = new Yjs.Text();
-          yText.insert(0, ${JSON.stringify(text)});
-          yDocs.set(newDocId, yText);
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+
+    // Step 2: Set text in a separate evaluate
+    await setDocumentText(session, result.documentId, text);
+    await waitForYjsSync(session);
     return result;
   } finally {
     await session.release();
@@ -367,14 +481,12 @@ export async function addSimpleText(boardId, { text, x, y }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Step 1: Create the object
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
           const objs = getObjectsAccessor();
-          const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
           const fields = {
@@ -386,15 +498,16 @@ export async function addSimpleText(boardId, { text, x, y }) {
             updated: null,
             parentId: null,
           };
-          const yText = new Yjs.Text();
-          yText.insert(0, ${JSON.stringify(text)});
-          yDocs.set(newDocId, yText);
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+
+    // Step 2: Set text in a separate evaluate
+    await setDocumentText(session, result.documentId, text);
+    await waitForYjsSync(session);
     return result;
   } finally {
     await session.release();

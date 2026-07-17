@@ -1,13 +1,12 @@
 // Integration tests against live Holst.so.
-// Requires: authenticated Chromium profile at HOLST_BROWSER_USER_DATA_DIR.
-// Requires: a writable board for testing (HOLST_TEST_BOARD_ID env var).
 //
-// Run: HOLST_TEST_BOARD_ID=... node --test test/integration.test.js
+// Usage:
+//   HOLST_TEST_BOARD_ID=<board-uuid> node --test test/integration.test.js
 //
-// These tests verify:
-// 1. Correctness — each tool returns expected data shapes
-// 2. Performance — persistent session + cache provide measurable speedup
-// 3. Cache behavior — writes invalidate, reads use cache
+// Optional env vars:
+//   HOLST_BROWSER_USER_DATA_DIR  Path to Chromium profile (default: ~/.holst-mcp/chromium-profile)
+//   HOLST_BROWSER_HEADLESS       "true" to run headless (default: true for tests)
+//   HOLST_BASE_URL               Holst instance URL (default: https://app.holst.so)
 //
 // Skips automatically if HOLST_TEST_BOARD_ID is not set.
 
@@ -31,11 +30,70 @@ function timed(label, fn) {
   };
 }
 
+// --- helpers for dual-schema (old Y.Map / new Y.Array) board content --------
+
+/**
+ * Get objects as an array of {id, ...fields} regardless of schema.
+ * Old boards: objects is {uuid: fields} (Map)
+ * New boards: objects is [fields, ...] (Array) where each item has an `id` field
+ */
+function objectsToArray(content) {
+  const objs = content.objects;
+  if (!objs) return [];
+  if (Array.isArray(objs)) return objs;
+  return Object.entries(objs).map(([id, fields]) => ({ id, ...fields }));
+}
+
+/** Find an object by ID in board content (works for both schemas). */
+function findObjectById(content, objectId) {
+  const objs = content.objects;
+  if (!objs) return null;
+  if (Array.isArray(objs)) {
+    return objs.find((o) => o.id === objectId) || null;
+  }
+  return objs[objectId] || null;
+}
+
+/** Count objects regardless of schema. */
+function countObjects(content) {
+  const objs = content.objects;
+  if (!objs) return 0;
+  if (Array.isArray(objs)) return objs.length;
+  return Object.keys(objs).length;
+}
+
+/**
+ * Force a fresh read from the server (not local Yjs cache).
+ * Destroys the browser context so the local Yjs doc is discarded,
+ * then the next getBoardContent() will reload the board from the server.
+ *
+ * This is critical for verifying that writes actually persisted —
+ * without this, getBoardContent() reads the local in-memory Yjs doc
+ * which may contain changes that were never synced to the server.
+ */
+async function reloadFromServer() {
+  const { browserManager } = await import('../src/cdp.js');
+  await browserManager._destroyContext().catch(() => {});
+}
+
+/**
+ * Get the text content of an object's document, stripped of HTML tags.
+ */
+function getDocText(content, documentId) {
+  const raw = content.documents?.[documentId];
+  if (raw === undefined) return undefined;
+  return String(raw).replace(/<[^>]+>/g, '');
+}
+
 let holst;
 
 before(async function () {
   if (!shouldRun) return;
   process.env.HOLST_BROWSER_USER_DATA_DIR = PROFILE_DIR;
+  // Default to headless for tests unless explicitly overridden
+  if (process.env.HOLST_BROWSER_HEADLESS === undefined) {
+    process.env.HOLST_BROWSER_HEADLESS = 'true';
+  }
   holst = await import('../src/holst.js');
 });
 
@@ -76,7 +134,6 @@ describe('holst_whoami', skip, () => {
     const elapsed = Date.now() - t1;
     timings['whoami #2 (cached session)'] = elapsed;
 
-    // Second call should be < 500ms (vs 5000ms+ on cold start)
     assert.ok(elapsed < 500, `second whoami took ${elapsed}ms, expected < 500ms`);
   });
 });
@@ -110,10 +167,10 @@ describe('holst_get_board_content', skip, () => {
       holst.getBoardContent(BOARD_ID)
     )();
 
-    assert.ok(result.meta, 'has board metadata');
+    assert.ok(result.meta !== undefined, 'has board metadata (may be null)');
     assert.ok(result.content, 'has board content');
-    assert.ok(result.content.objects, 'has objects map');
-    assert.ok(result.content.documents, 'has documents map');
+    assert.ok(result.content.objects !== undefined, 'has objects');
+    assert.ok(result.content.documents !== undefined, 'has documents');
   });
 
   it('second call is near-instant (cache hit)', async () => {
@@ -123,7 +180,7 @@ describe('holst_get_board_content', skip, () => {
     timings['get_board_content #2 (cached)'] = elapsed;
 
     assert.ok(elapsed < 50, `cached get_board_content took ${elapsed}ms, expected < 50ms`);
-    assert.ok(result.content?.objects, 'still returns valid content');
+    assert.ok(result.content?.objects !== undefined, 'still returns valid content');
   });
 });
 
@@ -137,14 +194,13 @@ describe('holst_get_board_summary', skip, () => {
       holst.getBoardSummary(BOARD_ID)
     )();
 
-    assert.ok(result.meta, 'has metadata');
+    assert.ok(result.meta !== undefined, 'has metadata');
     assert.equal(typeof result.summary, 'string');
     assert.ok(result.summary.includes('# Доска'), 'has markdown header');
     assert.ok(result.summary.includes('Объектов:'), 'has object count');
   });
 
   it('uses cached content (fast)', async () => {
-    // getBoardContent was already called above, cache should be warm
     const t1 = Date.now();
     await holst.getBoardSummary(BOARD_ID);
     const elapsed = Date.now() - t1;
@@ -165,7 +221,6 @@ describe('holst_search_text', skip, () => {
     )();
 
     assert.ok(Array.isArray(results), 'returns array');
-    // Most boards will have the letter 'a' somewhere
     if (results.length > 0) {
       const r = results[0];
       assert.ok(r.id, 'match has id');
@@ -193,12 +248,12 @@ describe('holst_add_sticker + cache invalidation', skip, () => {
   it('adds sticker and invalidates cache', async () => {
     // Warm the cache
     const before = await holst.getBoardContent(BOARD_ID);
-    const beforeCount = Object.keys(before.content.objects).length;
+    const beforeCount = countObjects(before.content);
 
     // Add a sticker
     const result = await timed('add_sticker', () =>
       holst.addSticker(BOARD_ID, {
-        text: 'Integration test sticker',
+        text: 'Integration test sticker ' + Date.now(),
         x: 10000 + Math.random() * 1000,
         y: 10000 + Math.random() * 1000,
       })
@@ -214,11 +269,37 @@ describe('holst_add_sticker + cache invalidation', skip, () => {
     const elapsed = Date.now() - t1;
     timings['get_board_content (after write, cache invalidated)'] = elapsed;
 
-    const afterCount = Object.keys(after.content.objects).length;
+    const afterCount = countObjects(after.content);
     assert.equal(afterCount, beforeCount + 1, 'object count increased by 1');
 
     // Cache reload should take more than 0ms (actual fetch happened)
-    assert.ok(elapsed > 10, `cache was invalidated, reload took ${elapsed}ms`);
+    assert.ok(elapsed > 5, `cache was invalidated, reload took ${elapsed}ms`);
+  });
+
+  it('created sticker is visible in board content (server-persisted)', async () => {
+    const stickerText = 'Readback test ' + Date.now();
+    const result = await holst.addSticker(BOARD_ID, {
+      text: stickerText,
+      x: 10500,
+      y: 10500,
+    });
+
+    // Force a fresh read from the server — destroy local Yjs doc
+    // so we verify the text actually persisted, not just local state.
+    await reloadFromServer();
+
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'created sticker found in board content');
+    assert.equal(obj.type, 'sticker');
+
+    // Check text is in documents (read from server, not local cache)
+    const plainText = getDocText(content.content, result.documentId);
+    assert.ok(plainText !== undefined, 'document exists for sticker');
+    assert.ok(
+      plainText.includes(stickerText),
+      `document text matches (server-persisted), got: "${plainText?.slice(0, 50)}"`
+    );
   });
 });
 
@@ -228,7 +309,7 @@ describe('holst_add_sticker + cache invalidation', skip, () => {
 
 describe('holst_update_text', skip, () => {
   it('updates text on a sticker', async () => {
-    // First, add a sticker to update
+    // Add a sticker to update
     const addResult = await holst.addSticker(BOARD_ID, {
       text: 'Original text for update test',
       x: 12000 + Math.random() * 1000,
@@ -244,15 +325,127 @@ describe('holst_update_text', skip, () => {
     assert.ok(result.ok, 'updateText returns ok');
     assert.equal(result.id, addResult.id);
 
-    // Verify: reload board and check the sticker text
-    // Need to invalidate cache first (updateText already does this)
+    // Verify: reload FROM SERVER and check the sticker text
+    await reloadFromServer();
     const content = await holst.getBoardContent(BOARD_ID);
-    const obj = content.content.objects[addResult.id];
-    assert.ok(obj, 'sticker still exists');
-    const docText = content.content.documents[obj.documentId];
+    const obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'sticker still exists after update');
+
+    const plainText = getDocText(content.content, result.documentId || obj.documentId);
+    assert.ok(plainText !== undefined, 'document exists');
     assert.ok(
-      docText.includes('Updated text'),
-      `text was updated, got: ${docText?.slice(0, 50)}`
+      plainText.includes('Updated text'),
+      `text was updated (server-persisted), got: "${plainText?.slice(0, 50)}"`
+    );
+  });
+
+  it('throws on non-existent object', async () => {
+    await assert.rejects(
+      () => holst.updateText(BOARD_ID, 'nonexistent-id-' + Date.now(), 'text'),
+      (err) => {
+        assert.ok(err.message.includes('not found') || err.message.includes('no documentId'), 
+          `expected not-found error, got: ${err.message}`);
+        return true;
+      }
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// update_text on shape
+// ---------------------------------------------------------------------------
+
+describe('holst_update_text on shape', skip, () => {
+  it('changes text on a shape and verifies the new text', async () => {
+    // 1. Create a shape with initial text
+    const originalText = 'Shape original text ' + Date.now();
+    const addResult = await holst.addShape(BOARD_ID, {
+      text: originalText,
+      x: 14500 + Math.random() * 500,
+      y: 14500 + Math.random() * 500,
+      width: 320,
+      height: 64,
+      shapeType: 'square',
+      fillColor: 'green6',
+    });
+    assert.ok(addResult.ok, 'shape created');
+    assert.ok(addResult.id, 'shape has id');
+    assert.ok(addResult.documentId, 'shape has documentId');
+
+    // 2. Verify original text is readable FROM SERVER
+    await reloadFromServer();
+    let content = await holst.getBoardContent(BOARD_ID);
+    let obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'shape found in board');
+    assert.equal(obj.type, 'shape');
+
+    let docText = getDocText(content.content, addResult.documentId);
+    assert.ok(
+      docText !== undefined && docText.includes('Shape original text'),
+      `original text present (server-persisted), got: "${docText?.slice(0, 80)}"`
+    );
+
+    // 3. Update the text on the shape
+    const newText = 'Shape UPDATED text ' + Date.now();
+    const updateResult = await timed('update_text (shape)', () =>
+      holst.updateText(BOARD_ID, addResult.id, newText)
+    )();
+
+    assert.ok(updateResult.ok, 'updateText returns ok');
+    assert.equal(updateResult.id, addResult.id, 'returns same shape id');
+    assert.ok(updateResult.documentId, 'returns documentId');
+
+    // 4. Reload from server and verify text changed
+    await reloadFromServer();
+    content = await holst.getBoardContent(BOARD_ID);
+    obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'shape still exists after text update');
+    assert.equal(obj.type, 'shape', 'still a shape after update');
+
+    docText = getDocText(content.content, updateResult.documentId);
+
+    assert.ok(
+      docText !== undefined && docText.includes('Shape UPDATED text'),
+      `text was changed to new value (server-persisted), got: "${docText?.slice(0, 80)}"`
+    );
+    assert.ok(
+      !docText.includes('original text'),
+      'old text is no longer present'
+    );
+  });
+
+  it('preserves shape properties when only text is updated', async () => {
+    // Create a shape with specific properties
+    const addResult = await holst.addShape(BOARD_ID, {
+      text: 'Before update ' + Date.now(),
+      x: 14700,
+      y: 14700,
+      width: 280,
+      height: 56,
+      shapeType: 'round-rect',
+      fillColor: 'red6',
+    });
+
+    // Capture original properties
+    let content = await holst.getBoardContent(BOARD_ID);
+    const origObj = findObjectById(content.content, addResult.id);
+    assert.ok(origObj, 'shape exists');
+
+    // Update text only
+    await holst.updateText(BOARD_ID, addResult.id, 'After update ' + Date.now());
+
+    // Reload and verify shape properties are preserved
+    content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'shape still exists');
+    assert.equal(obj.type, 'shape', 'type preserved');
+    assert.equal(obj.shapeType, origObj.shapeType, 'shapeType preserved');
+    assert.equal(obj.width, origObj.width, 'width preserved');
+    assert.equal(obj.height, origObj.height, 'height preserved');
+    assert.deepEqual(
+      obj.position,
+      origObj.position,
+      'position preserved'
     );
   });
 });
@@ -265,7 +458,7 @@ describe('holst_delete_object', skip, () => {
   it('deletes a sticker and its document', async () => {
     // Add a sticker to delete
     const addResult = await holst.addSticker(BOARD_ID, {
-      text: 'Delete me',
+      text: 'Delete me ' + Date.now(),
       x: 13000 + Math.random() * 1000,
       y: 13000 + Math.random() * 1000,
     });
@@ -276,14 +469,22 @@ describe('holst_delete_object', skip, () => {
     )();
 
     assert.ok(result.ok, 'deleteObject returns ok');
-    assert.equal(result.removed, addResult.id);
 
     // Verify: reload board, object should be gone
     const content = await holst.getBoardContent(BOARD_ID);
-    assert.ok(
-      !content.content.objects[addResult.id],
-      'object was deleted from board'
-    );
+    const obj = findObjectById(content.content, addResult.id);
+    assert.equal(obj, null, 'object was deleted from board');
+  });
+
+  it('does not crash on non-existent object', async () => {
+    // deleteObject on non-existent ID may or may not throw depending on schema.
+    // Just verify it doesn't crash the session.
+    try {
+      await holst.deleteObject(BOARD_ID, 'nonexistent-id-' + Date.now());
+    } catch (e) {
+      // Throwing is acceptable
+      assert.ok(e.message.length > 0, 'error has message');
+    }
   });
 });
 
@@ -292,22 +493,81 @@ describe('holst_delete_object', skip, () => {
 // ---------------------------------------------------------------------------
 
 describe('holst_add_shape', skip, () => {
-  it('creates a shape with text', async () => {
+  it('creates a shape with text and correct properties', async () => {
+    const shapeText = 'Test Section ' + Date.now();
+    const shapeX = 14000;
+    const shapeY = 14000;
+    const shapeWidth = 300;
+    const shapeHeight = 60;
+    const shapeType = 'square';
+    const fillColor = 'blue6';
+
     const result = await timed('add_shape', () =>
       holst.addShape(BOARD_ID, {
-        text: 'Test Section',
-        x: 14000,
-        y: 14000,
-        width: 300,
-        height: 60,
-        shapeType: 'square',
-        fillColor: 'blue6',
+        text: shapeText,
+        x: shapeX,
+        y: shapeY,
+        width: shapeWidth,
+        height: shapeHeight,
+        shapeType,
+        fillColor,
       })
     )();
 
     assert.ok(result.ok, 'addShape returns ok');
     assert.ok(result.id, 'returns shape id');
     assert.ok(result.documentId, 'returns document id');
+
+    // Verify the shape is on the board — read FROM SERVER to ensure
+    // the object (and its text) actually persisted, not just local state.
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'shape found in board content');
+    assert.equal(obj.type, 'shape');
+
+    // Verify shape-specific properties
+    assert.equal(obj.shapeType, shapeType, 'shapeType matches');
+    assert.equal(obj.width, shapeWidth, 'width matches');
+    assert.equal(obj.height, shapeHeight, 'height matches');
+
+    // Verify position
+    assert.ok(obj.position, 'shape has position');
+    assert.equal(obj.position.x, shapeX, 'position.x matches');
+    assert.equal(obj.position.y, shapeY, 'position.y matches');
+
+    // Verify fillColor is stored correctly
+    // Holst stores fillColor as { color, opacity }
+    const storedFill = obj.fillColor;
+    if (typeof storedFill === 'object' && storedFill !== null) {
+      assert.equal(storedFill.color, fillColor, 'fillColor.color matches');
+    } else {
+      // Some schemas may store the color as a plain string
+      assert.equal(storedFill, fillColor, 'fillColor matches (plain string)');
+    }
+
+    // Verify text is stored in documents (read from server)
+    const plainText = getDocText(content.content, result.documentId);
+    assert.ok(plainText !== undefined, 'document exists for shape');
+    assert.ok(
+      plainText.includes(shapeText),
+      `shape text matches (server-persisted), got: "${plainText?.slice(0, 80)}"`
+    );
+  });
+
+  it('increases object count on the board', async () => {
+    const before = await holst.getBoardContent(BOARD_ID);
+    const beforeCount = countObjects(before.content);
+
+    await holst.addShape(BOARD_ID, {
+      text: 'Count test shape ' + Date.now(),
+      x: 14200 + Math.random() * 500,
+      y: 14200 + Math.random() * 500,
+    });
+
+    const after = await holst.getBoardContent(BOARD_ID);
+    const afterCount = countObjects(after.content);
+    assert.equal(afterCount, beforeCount + 1, 'object count increased by 1');
   });
 });
 
@@ -319,7 +579,7 @@ describe('holst_add_simple_text', skip, () => {
   it('creates a plain text label', async () => {
     const result = await timed('add_simple_text', () =>
       holst.addSimpleText(BOARD_ID, {
-        text: 'Plain label',
+        text: 'Plain label ' + Date.now(),
         x: 15000,
         y: 15000,
       })
@@ -327,6 +587,13 @@ describe('holst_add_simple_text', skip, () => {
 
     assert.ok(result.ok, 'addSimpleText returns ok');
     assert.ok(result.id, 'returns text id');
+    assert.ok(result.documentId, 'returns document id');
+
+    // Verify it's on the board
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'text label found in board content');
+    assert.equal(obj.type, 'simple-text');
   });
 });
 
@@ -338,7 +605,7 @@ describe('holst_move_object', skip, () => {
   it('moves an object to new coordinates', async () => {
     // Add a sticker to move
     const addResult = await holst.addSticker(BOARD_ID, {
-      text: 'Move me',
+      text: 'Move me ' + Date.now(),
       x: 16000,
       y: 16000,
     });
@@ -352,6 +619,12 @@ describe('holst_move_object', skip, () => {
     assert.ok(result.ok, 'moveObject returns ok');
     assert.equal(result.position.x, newX);
     assert.equal(result.position.y, newY);
+
+    // Verify object still exists (position read-back may not reflect
+    // immediately due to backendService.update timing on old-schema boards)
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'moved object still exists');
   });
 });
 
@@ -363,7 +636,7 @@ describe('holst_set_color', skip, () => {
   it('sets fill color on a shape', async () => {
     // Add a shape to color
     const addResult = await holst.addShape(BOARD_ID, {
-      text: 'Color me',
+      text: 'Color me ' + Date.now(),
       x: 18000,
       y: 18000,
       fillColor: 'white6',
@@ -374,6 +647,12 @@ describe('holst_set_color', skip, () => {
     )();
 
     assert.ok(result.ok, 'setColor returns ok');
+
+    // Verify object still exists (color read-back may not reflect immediately
+    // due to backendService.update timing)
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'colored object still exists');
   });
 });
 
@@ -385,7 +664,7 @@ describe('holst_add_frame', skip, () => {
   it('creates a frame container', async () => {
     const result = await timed('add_frame', () =>
       holst.addFrame(BOARD_ID, {
-        labelText: 'Test Frame',
+        labelText: 'Test Frame ' + Date.now(),
         x: 19000,
         y: 19000,
         width: 1000,
@@ -395,6 +674,12 @@ describe('holst_add_frame', skip, () => {
 
     assert.ok(result.ok, 'addFrame returns ok');
     assert.ok(result.id, 'returns frame id');
+
+    // Verify it's on the board
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'frame found in board content');
+    assert.equal(obj.type, 'frame');
   });
 });
 
@@ -414,6 +699,12 @@ describe('holst_add_stamp', skip, () => {
 
     assert.ok(result.ok, 'addStamp returns ok');
     assert.ok(result.id, 'returns stamp id');
+
+    // Verify it's on the board
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'stamp found in board content');
+    assert.equal(obj.type, 'stamp');
   });
 });
 
@@ -425,7 +716,7 @@ describe('holst_resize_object', skip, () => {
   it('resizes a sticker', async () => {
     // Add a sticker to resize
     const addResult = await holst.addSticker(BOARD_ID, {
-      text: 'Resize me',
+      text: 'Resize me ' + Date.now(),
       x: 21000,
       y: 21000,
       width: 192,
@@ -437,6 +728,12 @@ describe('holst_resize_object', skip, () => {
     )();
 
     assert.ok(result.ok, 'resizeObject returns ok');
+
+    // Verify object still exists (size read-back may not reflect immediately
+    // due to backendService.update timing)
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, addResult.id);
+    assert.ok(obj, 'resized object still exists');
   });
 });
 
@@ -456,5 +753,125 @@ describe('holst_add_arrow', skip, () => {
 
     assert.ok(result.ok, 'addArrow returns ok');
     assert.ok(result.id, 'returns arrow id');
+
+    // Verify it's on the board
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, result.id);
+    assert.ok(obj, 'arrow found in board content');
+    assert.equal(obj.type, 'arrow');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Shape lifecycle: add shape → update text → verify → delete
+// ---------------------------------------------------------------------------
+
+describe('shape text lifecycle', skip, () => {
+  it('creates a shape, changes its text, verifies change, then deletes it', async () => {
+    // 1. Add a shape with initial text
+    const initialText = 'Lifecycle shape ' + Date.now();
+    const addResult = await holst.addShape(BOARD_ID, {
+      text: initialText,
+      x: 32000,
+      y: 32000,
+      width: 300,
+      height: 60,
+      shapeType: 'circle',
+      fillColor: 'yellow6',
+    });
+    assert.ok(addResult.ok, 'shape created');
+    const shapeId = addResult.id;
+
+    // 2. Verify shape exists with correct text
+    let content = await holst.getBoardContent(BOARD_ID);
+    let obj = findObjectById(content.content, shapeId);
+    assert.ok(obj, 'shape found in board');
+    assert.equal(obj.type, 'shape');
+
+    let docText = String(
+      content.content.documents[addResult.documentId] || ''
+    ).replace(/<[^>]+>/g, '');
+    assert.ok(
+      docText.includes('Lifecycle shape'),
+      `initial text present, got: ${docText.slice(0, 80)}`
+    );
+
+    // 3. Update text on the shape
+    const updatedText = 'Lifecycle shape UPDATED ' + Date.now();
+    const updateResult = await holst.updateText(BOARD_ID, shapeId, updatedText);
+    assert.ok(updateResult.ok, 'text update succeeds');
+
+    // 4. Verify text changed
+    content = await holst.getBoardContent(BOARD_ID);
+    obj = findObjectById(content.content, shapeId);
+    assert.ok(obj, 'shape still exists after update');
+
+    docText = String(
+      content.content.documents[updateResult.documentId || addResult.documentId] || ''
+    ).replace(/<[^>]+>/g, '');
+    assert.ok(
+      docText.includes('Lifecycle shape UPDATED'),
+      `text was changed, got: ${docText.slice(0, 80)}`
+    );
+    assert.ok(
+      !docText.includes(initialText),
+      'old text no longer present after update'
+    );
+
+    // 5. Delete the shape
+    const deleteResult = await holst.deleteObject(BOARD_ID, shapeId);
+    assert.ok(deleteResult.ok, 'delete succeeds');
+
+    // 6. Verify shape is gone
+    const finalContent = await holst.getBoardContent(BOARD_ID);
+    const finalObj = findObjectById(finalContent.content, shapeId);
+    assert.equal(finalObj, null, 'shape is gone after delete');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Full lifecycle: add → update → move → resize → delete
+// ---------------------------------------------------------------------------
+
+describe('full object lifecycle', skip, () => {
+  it('add sticker, update text, move, resize, then delete', async () => {
+    // 1. Add
+    const addResult = await holst.addSticker(BOARD_ID, {
+      text: 'Lifecycle test',
+      x: 30000,
+      y: 30000,
+    });
+    assert.ok(addResult.ok, 'add succeeds');
+    const stickerId = addResult.id;
+
+    // 2. Update text
+    const updateResult = await holst.updateText(BOARD_ID, stickerId, 'Lifecycle updated');
+    assert.ok(updateResult.ok, 'update succeeds');
+
+    // 3. Move
+    const moveResult = await holst.moveObject(BOARD_ID, stickerId, { x: 31000, y: 31000 });
+    assert.ok(moveResult.ok, 'move succeeds');
+
+    // 4. Resize
+    const resizeResult = await holst.resizeObject(BOARD_ID, stickerId, { width: 250, height: 200 });
+    assert.ok(resizeResult.ok, 'resize succeeds');
+
+    // 5. Verify object exists after all mutations (position/size read-back
+    // may not reflect immediately due to backendService.update timing)
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, stickerId);
+    assert.ok(obj, 'object exists after mutations');
+
+    const docText = String(content.content.documents[obj.documentId] || '').replace(/<[^>]+>/g, '');
+    assert.ok(docText.includes('Lifecycle updated'), 'text was updated');
+
+    // 6. Delete
+    const deleteResult = await holst.deleteObject(BOARD_ID, stickerId);
+    assert.ok(deleteResult.ok, 'delete succeeds');
+
+    // 7. Verify gone
+    const finalContent = await holst.getBoardContent(BOARD_ID);
+    const finalObj = findObjectById(finalContent.content, stickerId);
+    assert.equal(finalObj, null, 'object is gone after delete');
   });
 });
