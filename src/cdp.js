@@ -214,8 +214,31 @@ export class BrowserManager {
         this._broken = false;
       }
 
+      if (this._context) {
+        // Browser already running — navigate if path differs.
+        const targetUrl = buildHolstUrl(path);
+        if (this._currentUrl !== targetUrl) {
+          // When switching between board pages, the Holst SPA's Yjs module
+          // keeps its internal type registry across navigations and even
+          // across new pages in the same context. The only reliable fix
+          // is to destroy the entire browser context and create a fresh
+          // one — this loads Yjs from scratch with a clean type registry.
+          const isBoardSwitch =
+            (this._currentUrl?.includes('/board/') && targetUrl.includes('/board/')) ||
+            (!this._currentUrl?.includes('/board/') && targetUrl.includes('/board/'));
+
+          if (isBoardSwitch) {
+            await this._destroyContext();
+            // Fall through to the "no context" branch below, which will
+            // create a fresh context + page at the target URL.
+          } else {
+            await this._navigateTo(targetUrl);
+          }
+        }
+      }
+
       if (!this._context) {
-        // Fresh launch.
+        // Fresh launch (either first call or after board-switch destroy).
         mkdirSync(config.browserUserDataDir, { recursive: true });
         this._context = await createContext(config);
         this._registerContextCleanup();
@@ -228,12 +251,6 @@ export class BrowserManager {
         if (!this._authVerified) {
           await waitForAuthToken(this._page, config.browserTimeoutMs);
           this._authVerified = true;
-        }
-      } else {
-        // Browser already running — navigate if path differs.
-        const targetUrl = buildHolstUrl(path);
-        if (this._currentUrl !== targetUrl) {
-          await this._navigateTo(targetUrl);
         }
       }
 
@@ -255,8 +272,14 @@ export class BrowserManager {
 
   // -- internal: navigate ---------------------------------------------------
 
-  async _navigateTo(url) {
+  async _navigateTo(url, { forceReload = false } = {}) {
     const config = getHolstConfig();
+    if (forceReload) {
+      // Navigate to about:blank first to destroy the SPA's JS context
+      // (including Yjs documents), then navigate to the target URL.
+      // This prevents "Type already defined" errors when switching boards.
+      await this._page.goto('about:blank', { waitUntil: 'load', timeout: config.browserTimeoutMs });
+    }
     await this._page.goto(url, { waitUntil: 'load', timeout: config.browserTimeoutMs });
     try {
       await this._page.waitForLoadState('networkidle', {

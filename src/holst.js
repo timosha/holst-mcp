@@ -1,6 +1,5 @@
 // Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
-import { randomUUID } from 'node:crypto';
 import { browserManager } from './cdp.js';
 import {
   createBoardCache,
@@ -11,6 +10,62 @@ import {
 // -- board content cache ----------------------------------------------------
 
 const boardCache = createBoardCache();
+
+/**
+ * Snippet injected into page eval strings to provide a unified API for board object
+ * manipulation that works regardless of whether the board uses the old Y.Map schema
+ * or the new Y.Array schema.
+ *
+ * Uses `window.ds.backendService` (the Holst DataService's backend) which exposes
+ * add/update/remove/getCurrentState methods polymorphically across schemas.
+ *
+ * The returned `objs` object exposes:
+ *   objs.maxZ()              — highest zIndex among existing objects
+ *   objs.minZ()              — lowest zIndex among existing objects
+ *   objs.add(fields, id)     — create a new object with the given fields and id
+ *   objs.update(id, partial) — update fields on an existing object (immediate, no throttle)
+ *   objs.remove(id)          — delete an object by id
+ *   objs.getDocId(objectId)  — get the documentId field of an object
+ */
+const OBJECTS_HELPER = `
+  function getObjectsAccessor() {
+    const ds = window.ds;
+    const backend = ds.backendService;
+    return {
+      maxZ() {
+        let m = 0;
+        for (const { state } of backend.getCurrentState()) {
+          const z = state && state.zIndex;
+          if (typeof z === 'number' && z > m) m = z;
+        }
+        return m;
+      },
+      minZ() {
+        let m = 0;
+        for (const { state } of backend.getCurrentState()) {
+          const z = state && state.zIndex;
+          if (typeof z === 'number' && z < m) m = z;
+        }
+        return m;
+      },
+      add(fields, id) {
+        backend.add(fields, false, id);
+      },
+      update(id, partial) {
+        backend.update(id, partial, false, true);
+      },
+      remove(id) {
+        backend.remove(id);
+      },
+      getDocId(objectId) {
+        for (const { id: oid, state } of backend.getCurrentState()) {
+          if (oid === objectId) return state && state.documentId;
+        }
+        return null;
+      },
+    };
+  }
+`;
 
 function invalidateBoardCache(boardId) {
   boardCache.invalidate(boardId);
@@ -143,20 +198,14 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
           const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
-          // figure out next zIndex (look at toJSON of each Y.Map)
-          let maxZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z > maxZ) maxZ = z;
-          }
-          const yStickerMap = new Yjs.Map();
           const fields = {
             type: 'sticker',
             documentId: newDocId,
@@ -164,19 +213,15 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             width: ${Number(width)},
             height: ${Number(height)},
             textScale: 0.7346875,
-            zIndex: maxZ + 1,
+            zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) yStickerMap.set(k, fields[k]);
           const yText = new Yjs.Text();
           yText.insert(0, ${JSON.stringify(text)});
-          yDoc.transact(() => {
-            yDocs.set(newDocId, yText);
-            yObjects.set(newId, yStickerMap);
-          });
+          yDocs.set(newDocId, yText);
+          objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -198,30 +243,24 @@ export async function updateText(boardId, objectId, text) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
           const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
-          const obj = yObjects.get(${JSON.stringify(objectId)});
-          if (!obj) return { __error: 'object not found: ' + ${JSON.stringify(objectId)} };
-          const docId = obj.get ? obj.get('documentId') : obj.documentId;
-          if (!docId) return { __error: 'object has no documentId' };
-          yDoc.transact(() => {
-            // Replace document text: Y.Text supports delete + insert
-            const yText = yDocs.get(docId);
-            if (yText && typeof yText.delete === 'function' && typeof yText.insert === 'function') {
-              if (yText.length > 0) yText.delete(0, yText.length);
-              yText.insert(0, ${JSON.stringify(text)});
-            } else {
-              // fallback: replace entire entry with fresh Y.Text
-              const fresh = new Yjs.Text();
-              fresh.insert(0, ${JSON.stringify(text)});
-              yDocs.set(docId, fresh);
-            }
-            // bump updated timestamp on object's Y.Map
-            if (obj.set) obj.set('updated', { a: 0, t: Date.now() });
-          });
+          const docId = objs.getDocId(${JSON.stringify(objectId)});
+          if (!docId) return { __error: 'object not found or has no documentId: ' + ${JSON.stringify(objectId)} };
+          const yText = yDocs.get(docId);
+          if (yText && typeof yText.delete === 'function' && typeof yText.insert === 'function') {
+            if (yText.length > 0) yText.delete(0, yText.length);
+            yText.insert(0, ${JSON.stringify(text)});
+          } else {
+            const fresh = new Yjs.Text();
+            fresh.insert(0, ${JSON.stringify(text)});
+            yDocs.set(docId, fresh);
+          }
+          objs.update(${JSON.stringify(objectId)}, { updated: { a: 0, t: Date.now() } });
           return { ok: true, id: ${JSON.stringify(objectId)}, documentId: docId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -242,17 +281,14 @@ export async function deleteObject(boardId, objectId) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
-          const obj = yObjects.get(${JSON.stringify(objectId)});
-          if (!obj) return { __error: 'object not found' };
-          const docId = obj.get ? obj.get('documentId') : obj.documentId;
-          yDoc.transact(() => {
-            yObjects.delete(${JSON.stringify(objectId)});
-            if (docId) yDocs.delete(docId);
-          });
+          const docId = objs.getDocId(${JSON.stringify(objectId)});
+          objs.remove(${JSON.stringify(objectId)});
+          if (docId) yDocs.delete(docId);
           return { ok: true, removed: ${JSON.stringify(objectId)}, removedDocument: docId || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -285,19 +321,14 @@ export async function addShape(boardId, {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
           const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
-          let maxZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z > maxZ) maxZ = z;
-          }
-          const map = new Yjs.Map();
           const fields = {
             type: 'shape',
             shapeType: ${JSON.stringify(shapeType)},
@@ -309,19 +340,15 @@ export async function addShape(boardId, {
             strokeColor: { color: ${JSON.stringify(strokeColor)}, opacity: 1 },
             strokeWidth: ${Number(strokeWidth)},
             position: { x: ${Number(x)}, y: ${Number(y)} },
-            zIndex: maxZ + 1,
+            zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) map.set(k, fields[k]);
           const yText = new Yjs.Text();
           yText.insert(0, ${JSON.stringify(text)});
-          yDoc.transact(() => {
-            yDocs.set(newDocId, yText);
-            yObjects.set(newId, map);
-          });
+          yDocs.set(newDocId, yText);
+          objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -342,36 +369,27 @@ export async function addSimpleText(boardId, { text, x, y }) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
           const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
-          let maxZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z > maxZ) maxZ = z;
-          }
-          const map = new Yjs.Map();
           const fields = {
             type: 'simple-text',
             position: { x: ${Number(x)}, y: ${Number(y)} },
             documentId: newDocId,
-            zIndex: maxZ + 1,
+            zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) map.set(k, fields[k]);
           const yText = new Yjs.Text();
           yText.insert(0, ${JSON.stringify(text)});
-          yDoc.transact(() => {
-            yDocs.set(newDocId, yText);
-            yObjects.set(newId, map);
-          });
+          yDocs.set(newDocId, yText);
+          objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -399,17 +417,11 @@ export async function addArrow(boardId, {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
           const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
-          let maxZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z > maxZ) maxZ = z;
-          }
-          const map = new Yjs.Map();
           const start = ${JSON.stringify(start)};
           const end = ${JSON.stringify(end)};
           // Normalize endpoints to Holst format
@@ -435,16 +447,12 @@ export async function addArrow(boardId, {
             position: { x: 0, y: 0 },
             start: normalize(start),
             end: normalize(end),
-            zIndex: maxZ + 1,
+            zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) map.set(k, fields[k]);
-          yDoc.transact(() => {
-            yObjects.set(newId, map);
-          });
+          objs.add(fields, newId);
           return { ok: true, id: newId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -465,14 +473,12 @@ export async function moveObject(boardId, objectId, { x, y }) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const yObjects = yDoc.getMap('objects');
-          const obj = yObjects.get(${JSON.stringify(objectId)});
-          if (!obj || !obj.set) return { __error: 'object not found or not mutable' };
-          yDoc.transact(() => {
-            obj.set('position', { x: ${Number(x)}, y: ${Number(y)} });
-            obj.set('updated', { a: 0, t: Date.now() });
+          const objs = getObjectsAccessor();
+          objs.update(${JSON.stringify(objectId)}, {
+            position: { x: ${Number(x)}, y: ${Number(y)} },
+            updated: { a: 0, t: Date.now() },
           });
           return { ok: true, id: ${JSON.stringify(objectId)}, position: { x: ${Number(x)}, y: ${Number(y)} } };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
@@ -494,16 +500,14 @@ export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const yObjects = yDoc.getMap('objects');
-          const obj = yObjects.get(${JSON.stringify(objectId)});
-          if (!obj || !obj.set) return { __error: 'object not found' };
-          yDoc.transact(() => {
-            ${fillColor ? `obj.set('fillColor', { color: ${JSON.stringify(fillColor)}, opacity: 1 });` : ''}
-            ${strokeColor ? `obj.set('strokeColor', { color: ${JSON.stringify(strokeColor)}, opacity: 1 });` : ''}
-            obj.set('updated', { a: 0, t: Date.now() });
-          });
+          const objs = getObjectsAccessor();
+          const update = {};
+          ${fillColor ? `update.fillColor = { color: ${JSON.stringify(fillColor)}, opacity: 1 };` : ''}
+          ${strokeColor ? `update.strokeColor = { color: ${JSON.stringify(strokeColor)}, opacity: 1 };` : ''}
+          update.updated = { a: 0, t: Date.now() };
+          objs.update(${JSON.stringify(objectId)}, update);
           return { ok: true, id: ${JSON.stringify(objectId)} };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -532,18 +536,11 @@ export async function addFrame(boardId, {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
-          let minZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z < minZ) minZ = z;
-          }
           // Frames sit BELOW everything (negative zIndex) so they don't cover content.
-          const map = new Yjs.Map();
           const fields = {
             type: 'frame',
             width: ${Number(width)},
@@ -551,16 +548,12 @@ export async function addFrame(boardId, {
             labelText: ${JSON.stringify(labelText)},
             fillColor: { color: ${JSON.stringify(fillColor)} },
             position: { x: ${Number(x)}, y: ${Number(y)} },
-            zIndex: minZ - 1,
+            zIndex: objs.minZ() - 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) map.set(k, fields[k]);
-          yDoc.transact(() => {
-            yObjects.set(newId, map);
-          });
+          objs.add(fields, newId);
           return { ok: true, id: newId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -589,33 +582,22 @@ export async function addStamp(boardId, {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const Yjs = window.Yjs;
-          const yObjects = yDoc.getMap('objects');
+          const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
-          let maxZ = 0;
-          for (const [, v] of yObjects.entries()) {
-            const z = v && v.get ? v.get('zIndex') : (v && v.zIndex);
-            if (typeof z === 'number' && z > maxZ) maxZ = z;
-          }
-          const map = new Yjs.Map();
           const fields = {
             type: 'stamp',
             data: { type: ${JSON.stringify(stampType)}, text: ${JSON.stringify(text)} },
             width: ${Number(width)},
             height: ${Number(height)},
             position: { x: ${Number(x)}, y: ${Number(y)} },
-            zIndex: maxZ + 1,
+            zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            id: newId,
             parentId: null,
           };
-          for (const k of Object.keys(fields)) map.set(k, fields[k]);
-          yDoc.transact(() => {
-            yObjects.set(newId, map);
-          });
+          objs.add(fields, newId);
           return { ok: true, id: newId };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -636,96 +618,20 @@ export async function resizeObject(boardId, objectId, { width, height }) {
   try {
     const result = await session.evaluate(
       `(() => {
+        ${OBJECTS_HELPER}
         try {
-          const yDoc = window.ds.yPersistence.yDoc;
-          const yObjects = yDoc.getMap('objects');
-          const obj = yObjects.get(${JSON.stringify(objectId)});
-          if (!obj || !obj.set) return { __error: 'object not found' };
-          yDoc.transact(() => {
-            ${width ? `obj.set('width', ${Number(width)});` : ''}
-            ${height ? `obj.set('height', ${Number(height)});` : ''}
-            obj.set('updated', { a: 0, t: Date.now() });
-          });
+          const objs = getObjectsAccessor();
+          const update = {};
+          ${width ? `update.width = ${Number(width)};` : ''}
+          ${height ? `update.height = ${Number(height)};` : ''}
+          update.updated = { a: 0, t: Date.now() };
+          objs.update(${JSON.stringify(objectId)}, update);
           return { ok: true, id: ${JSON.stringify(objectId)} };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
     return result;
-  } finally {
-    await session.release();
-  }
-}
-
-/**
- * Create a new board (channel) in a workspace.
- * Uses POST /gapi/channel/create with { name, type: 'board', parent_id, parent_type: 'workspace' }.
- * Returns the new board metadata including its id.
- */
-export async function createBoard({ name = 'Без названия', workspaceId, parentId, parentType = 'workspace' }) {
-  const session = await browserManager.getSession();
-  try {
-    // If no workspaceId provided, get the browser session's first workspace where user is admin/member.
-    let wsId = workspaceId || parentId;
-    if (!wsId) {
-      const me = await gapiInPage(session, '/gapi/current_user');
-      // Find first workspace where user has admin or member role
-      const wsUsers = me?.workspace_users || [];
-      const workspaces = me?.workspaces || [];
-      const eligible = wsUsers.find(wsu => {
-        if (wsu.role !== 'admin' && wsu.role !== 'member') return false;
-        return workspaces.some(w => w.id === wsu.workspace_id);
-      });
-      wsId = eligible?.workspace_id;
-      if (!wsId) wsId = workspaces?.[0]?.id;
-      if (!wsId) throw new Error('No workspace available. Provide workspaceId.');
-    }
-
-    // The Holst client generates a UUID locally; the server accepts it as the channel id.
-    const body = {
-      id: randomUUID(),
-      name,
-      type: 'board',
-      parent_id: wsId,
-      parent_type: parentType,
-    };
-
-    const result = await session.evaluate(
-      `(async () => {
-        let auth = {};
-        try {
-          auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
-        } catch (e) {
-          return { __error: 'invalid JSON in localStorage[social-auth-store]' };
-        }
-        const token = auth.token;
-        if (!token) return { __error: "Holst is not authenticated: no token in localStorage['social-auth-store'].token" };
-        const headers = {
-          'Authorization': 'Bearer ' + token,
-          'Accept': 'application/json',
-          'Content-Type': 'application/json',
-        };
-        const body = ${JSON.stringify(body)};
-        const r = await fetch('/gapi/channel/create', {
-          method: 'POST',
-          credentials: 'include',
-          headers,
-          body: JSON.stringify(body),
-        });
-        const ct = r.headers.get('content-type') || '';
-        let respBody = ct.includes('json') ? await r.json() : await r.text();
-        return { __status: r.status, __body: respBody };
-      })()`,
-      { awaitPromise: true }
-    );
-
-    if (result?.__error) throw new Error(result.__error);
-    if (result?.__status >= 400) {
-      throw new Error(`Holst API ${result.__status}: ${typeof result.__body === 'string' ? result.__body.slice(0, 300) : JSON.stringify(result.__body).slice(0, 300)}`);
-    }
-
-    const board = result?.__body;
-    return { ok: true, board };
   } finally {
     await session.release();
   }
