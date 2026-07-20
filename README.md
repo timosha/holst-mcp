@@ -39,11 +39,17 @@ MCP-сервер для работы с досками Holst.so через Claud
 | `holst_delete_object` | Удалить объект |
 | `holst_flush_board` | Дождаться синхронизации pending-записей с сервером (см. ниже) |
 
-Все write-тулзы (`add_*`, `update_text`, `move_object`, `resize_object`, `set_color`, `delete_object`)
-отправляют мутации сразу, но **не ждут подтверждения синхронизации** — они возвращаются после
-`flushNow()` (flush throttled updates + force WS sync, без poll). После серии write-вызовов клиент
-должен вызвать `holst_flush_board` один раз, чтобы гарантировать, что изменения дошли до сервера
-перед чтением (`get_board_content`, `get_board_summary`, `search_text`) или завершением сессии.
+Write-тулзы отправляют мутации сразу, но **не ждут подтверждения синхронизации**. Часть из них
+вызывает `flushNow()` (flush throttled updates + force WS sync, без poll) перед возвратом:
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
+(`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`,
+`delete_object`) отправляют мутацию через `backendService`/Yjs и возвращаются без какого-либо
+flush — для них `holst_flush_board` после серии вызовов **обязателен**, иначе throttled-обновления
+могут не уйти на сервер вовсе.
+
+После серии write-вызовов клиент должен вызвать `holst_flush_board` один раз, чтобы гарантировать,
+что изменения дошли до сервера перед чтением (`get_board_content`, `get_board_summary`,
+`search_text`) или завершением сессии.
 
 Yjs в фоне мерджит concurrent-редактирование на других подключённых клиентах.
 
@@ -165,7 +171,10 @@ Yjs автоматически синкает изменения через WebS
 Write-тулзы не ждут подтверждения синхронизации — это даёт ~8× ускорение на bulk-записях
 (27 объектов → ~4s вместо 30–40s). Внутри `src/holst.js` синхронизация разрезана на две функции:
 
-- `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается каждой write-тулзой.
+- `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается только write-тулзами
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
+  (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object`)
+  не вызывают `flushNow` — для них flush выполняется только при явном вызове `holst_flush_board`.
 - `awaitSynced(session)` — poll `hasUnsyncedChanges$` пока не `false` (или 5s timeout).
 - `flushBoard(boardId)` — экспортируемая обёртка: `getBoardSession` → `flushNow` → `awaitSynced` → release.
   Это то, что вызывает MCP-тулза `holst_flush_board`.
@@ -220,7 +229,8 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 { "boardId": "...", "objectId": "...", "text": "новый текст" }
 ```
 
-Меняет текст в существующем объекте через `Y.Text.delete + insert`, не пересоздаёт объект.
+Меняет текст в существующем объекте через `singleDocumentStore.createFromString()` (создаёт новый
+Y.Text из строки и заменяет старый документ), не пересоздаёт сам объект.
 
 ### `holst_flush_board`
 ```json
@@ -239,7 +249,7 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 
 ## Подводные камни
 
-- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `update_text` и т.п. возвращаются после `flushNow` (мутации отправлены), но не ждут подтверждения синхронизации. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
+- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` возвращаются после `flushNow` (мутации отправлены, без подтверждения). `add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object` не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
 - **Схема Holst может измениться.** Если изменятся share-ключи (`documents`, `objects`), Yjs-типы или window-глобалы (`window.ds`, `window.Yjs`), нужно править `src/holst.js`.
 - **Bearer-токен ротируется при логауте.** Если пользователь разлогинился, MCP откроет Chromium и попросит снова войти.
 - **Один профиль Chromium нельзя открыть параллельно.** MCP сериализует доступ к `HOLST_BROWSER_USER_DATA_DIR`, чтобы не ловить `SingletonLock`.
