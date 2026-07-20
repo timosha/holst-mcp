@@ -76,15 +76,21 @@ function getCachedBoard(boardId) {
 }
 
 /**
- * After mutating the Yjs doc, force the WebSocket provider to sync changes
- * to the server and wait until all changes are confirmed synced.
+ * Flush pending Yjs mutations WITHOUT waiting for sync confirmation.
  *
- * Uses Holst's yPersistence API:
- *   - forceSync() — forces the WS provider to send pending updates
- *   - hasUnsyncedChanges$ — observable, true when there are unsynced changes
- *   - flushAllThrottledUpdates() — flushes any throttled backendService updates
+ * Triggers two things and returns immediately:
+ *   1. flushAllThrottledUpdates() — flush any throttled backendService updates
+ *   2. forceSync() — force the WS provider to send pending updates to the server
+ *
+ * This is the fast path used by write tools (addSticker, addShape, etc.).
+ * The mutations are dispatched but NOT yet confirmed synced to the server
+ * when this returns. Callers that need to read back persisted state should
+ * follow a batch of writes with `flushBoard()` (which polls until synced).
+ *
+ * @see awaitSynced for the polling half
+ * @see flushBoard for the MCP-facing wrapper
  */
-async function waitForYjsSync(session) {
+async function flushNow(session) {
   // 1. Flush any throttled updates from backendService
   await session.evaluate(
     `(() => {
@@ -94,46 +100,70 @@ async function waitForYjsSync(session) {
     })()`
   );
 
-  // 2. Force the Yjs WebSocket provider to sync
+  // 2. Force the Yjs WebSocket provider to sync (does not wait for confirmation)
   await session.evaluate(
     `(() => {
       const yp = window.ds?.yPersistence;
       if (!yp) return;
-      // forceSync is available on yPersistence
       if (typeof yp.forceSync === 'function') yp.forceSync();
     })()`
   );
+}
 
-  // 3. Poll hasUnsyncedChanges until false (or timeout)
+/**
+ * Poll until the Yjs WebSocket provider confirms all changes are synced
+ * to the server, or until the 5s timeout expires.
+ *
+ * Uses Holst's yPersistence.hasUnsyncedChanges$ observable.
+ *
+ * @returns {boolean} true if synced within the timeout, false on timeout
+ */
+async function awaitSynced(session) {
   const deadline = Date.now() + 5000;
-  let synced = false;
   while (Date.now() < deadline) {
     const hasUnsynced = await session.evaluate(
       `(() => {
         const yp = window.ds?.yPersistence;
         if (!yp) return false;
-        // hasUnsyncedChanges$ is an observable — read its current value
-        if (yp._hasUnsyncedChanges$ !== undefined) return yp._hasUnsyncedChanges$;
-        if (yp.hasUnsyncedChanges$ !== undefined) {
-          // If it's a function (getter), call it; if it has .get(), use that
-          const val = typeof yp.hasUnsyncedChanges$ === 'function' 
-            ? yp.hasUnsyncedChanges$() 
-            : yp.hasUnsyncedChanges$;
-          return typeof val === 'object' && val !== null 
-            ? (val.get ? val.get() : true) 
-            : val;
+        // hasUnsyncedChanges$ is an RxJS/Signal-like observable. The actual
+        // boolean lives in a private _value field. Try the known shapes in
+        // order of preference; fall back to older accessor patterns.
+        const candidates = [
+          yp._hasUnsyncedChanges$,
+          yp.hasUnsyncedChanges$,
+        ];
+        for (const c of candidates) {
+          if (c === undefined || c === null) continue;
+          // BehaviorSubject-shaped: { _value: boolean }
+          if (typeof c === 'object' && '_value' in c) return c._value;
+          // Wrapper around a source BehaviorSubject: { source: { _value } }
+          if (typeof c === 'object' && c.source && '_value' in c.source) return c.source._value;
+          // Older accessor pattern: .get()
+          if (typeof c.get === 'function') return c.get();
+          // Function getter
+          if (typeof c === 'function') return c();
+          // Raw boolean
+          if (typeof c === 'boolean') return c;
         }
-        return false;
+        return false; // no observable found → assume synced
       })()`
     );
-    if (!hasUnsynced) {
-      synced = true;
-      break;
-    }
+    if (!hasUnsynced) return true;
     await new Promise((r) => setTimeout(r, 200));
   }
+  return false;
+}
 
-  return synced;
+/**
+ * Back-compat wrapper: flush + wait for sync confirmation.
+ *
+ * Equivalent to the pre-Option-B `waitForYjsSync` behavior. Write tools no
+ * longer call this — they call `flushNow` for a fast return. This wrapper is
+ * retained for any internal caller that wants the old full-sync semantics.
+ */
+async function waitForYjsSync(session) {
+  await flushNow(session);
+  return awaitSynced(session);
 }
 
 /**
@@ -347,7 +377,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
     // mutation happens AFTER backendService.add() has finished creating the
     // empty document, so our mutation isn't overwritten.
     await setDocumentText(session, result.documentId, text);
-    await waitForYjsSync(session);
+    await flushNow(session);
     return result;
   } finally {
     await session.release();
@@ -380,7 +410,7 @@ export async function updateText(boardId, objectId, text) {
     // Step 2: Set text using singleDocumentStore.createFromString()
     // Use replace=true to delete old content first (createFromString appends otherwise)
     await setDocumentText(session, result.documentId, text, { replace: true });
-    await waitForYjsSync(session);
+    await flushNow(session);
     return result;
   } finally {
     await session.release();
@@ -467,7 +497,7 @@ export async function addShape(boardId, {
 
     // Step 2: Set text in a separate evaluate
     await setDocumentText(session, result.documentId, text);
-    await waitForYjsSync(session);
+    await flushNow(session);
     return result;
   } finally {
     await session.release();
@@ -507,7 +537,7 @@ export async function addSimpleText(boardId, { text, x, y }) {
 
     // Step 2: Set text in a separate evaluate
     await setDocumentText(session, result.documentId, text);
-    await waitForYjsSync(session);
+    await flushNow(session);
     return result;
   } finally {
     await session.release();
@@ -754,6 +784,31 @@ export async function whoAmI() {
   const session = await browserManager.getSession();
   try {
     return await gapiInPage(session, '/gapi/current_user');
+  } finally {
+    await session.release();
+  }
+}
+
+/**
+ * Wait for all pending Yjs mutations on a board to be synced to the server.
+ *
+ * Write tools (addSticker, addShape, addSimpleText, updateText, etc.) call
+ * `flushNow` and return immediately — they do NOT wait for sync confirmation.
+ * After a batch of writes, the client should call `flushBoard(boardId)` once
+ * to block until all changes are confirmed persisted.
+ *
+ * Re-flushes throttled updates + forces WS sync, then polls until synced
+ * (or 5s timeout). Safe to call when there is nothing pending (returns fast).
+ *
+ * @param {string} boardId
+ * @returns {Promise<{ ok: boolean, synced: boolean, boardId: string }>}
+ */
+export async function flushBoard(boardId) {
+  const session = await getBoardSession(boardId);
+  try {
+    await flushNow(session);
+    const synced = await awaitSynced(session);
+    return { ok: true, synced, boardId };
   } finally {
     await session.release();
   }

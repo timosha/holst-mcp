@@ -26,6 +26,7 @@ import {
   setColor,
   resizeObject,
   whoAmI,
+  flushBoard,
 } from './holst.js';
 
 const server = new Server(
@@ -89,7 +90,7 @@ const TOOLS = [
   {
     name: 'holst_add_sticker',
     description:
-      'Добавить стикер на доску. Изменения синкаются автоматически. По умолчанию 192×192 в координатах x,y. Требуется чтобы пользователь имел права на запись (admin/editor).',
+      'Добавить стикер на доску. Изменения отправляются на сервер сразу, но НЕ ждут подтверждения синхронизации — для гарантии вызови holst_flush_board после серии записей. По умолчанию 192×192 в координатах x,y. Требуется чтобы пользователь имел права на запись (admin/editor).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -281,6 +282,27 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'holst_flush_board',
+    description:
+      'Дождаться синхронизации всех pending-записей на доске с сервером. ' +
+      'Write-инструменты (add_sticker, add_shape, add_simple_text, update_text, ' +
+      'add_frame, add_stamp, move_object, resize_object, set_color, delete_object) ' +
+      'возвращаются сразу после отправки мутаций и НЕ ждут подтверждения синхронизации. ' +
+      'После серии write-вызовов вызови holst_flush_board ОДИН раз, чтобы ' +
+      'гарантировать, что все изменения дошли до сервера перед чтением (get_board_content, ' +
+      'get_board_summary, search_text) или завершением сессии. Безопасно вызывать, ' +
+      'даже если нет pending-изменений (вернётся быстро). Возвращает { ok, synced, boardId }. ' +
+      'Таймаут — 5 секунд; если synced=false, синхронизация не завершилась вовремя.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        boardId: { type: 'string', description: 'UUID доски для flush' },
+      },
+      required: ['boardId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
@@ -337,6 +359,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         break;
       case 'holst_add_stamp':
         result = await addStamp(args.boardId, args);
+        break;
+      case 'holst_flush_board':
+        result = await flushBoard(args.boardId);
         break;
       default:
         throw new Error('Unknown tool: ' + name);

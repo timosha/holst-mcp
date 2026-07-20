@@ -875,3 +875,116 @@ describe('full object lifecycle', skip, () => {
     assert.equal(finalObj, null, 'object is gone after delete');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Option B: flushBoard — skip per-call sync, flush once per batch
+// ---------------------------------------------------------------------------
+
+describe('holst_flush_board (Option B: batch + flush)', skip, () => {
+  it('flushBoard returns ok+synced on a board with no pending writes', async () => {
+    const result = await holst.flushBoard(BOARD_ID);
+    assert.ok(result.ok, 'flushBoard returns ok');
+    assert.equal(result.boardId, BOARD_ID, 'echoes boardId');
+    // synced should be true (nothing pending → immediate sync confirmation)
+    assert.equal(result.synced, true, 'reports synced=true when nothing pending');
+  });
+
+  it('batch of writes + one flushBoard persists all stickers to server', async () => {
+    const N = 5;
+    const stamp = Date.now();
+
+    // Baseline count
+    const before = await holst.getBoardContent(BOARD_ID);
+    const beforeCount = countObjects(before.content);
+
+    // Batch: N addSimpleText calls (each uses flushNow, returns fast)
+    const created = [];
+    const t0 = Date.now();
+    for (let i = 0; i < N; i++) {
+      const r = await holst.addSimpleText(BOARD_ID, {
+        text: `flush-batch ${stamp} #${i}`,
+        x: 40000 + i * 100,
+        y: 40000,
+      });
+      assert.ok(r.ok, `addSimpleText #${i} returns ok`);
+      created.push(r);
+    }
+    const batchMs = Date.now() - t0;
+    timings[`flush-batch: ${N} writes (flushNow only)`] = batchMs;
+
+    // One flushBoard to sync the whole batch
+    const flushResult = await holst.flushBoard(BOARD_ID);
+    assert.ok(flushResult.ok, 'flushBoard returns ok after batch');
+    assert.equal(flushResult.synced, true, 'batch synced within timeout');
+
+    // Force a fresh read from the server — destroy local Yjs doc
+    await reloadFromServer();
+
+    // Verify ALL N stickers persisted to the server
+    const content = await holst.getBoardContent(BOARD_ID);
+    const afterCount = countObjects(content.content);
+    assert.equal(afterCount, beforeCount + N, `object count increased by ${N}`);
+
+    for (const r of created) {
+      const obj = findObjectById(content.content, r.id);
+      assert.ok(obj, `sticker ${r.id} found in server-persisted content`);
+      assert.equal(obj.type, 'simple-text');
+      const text = getDocText(content.content, r.documentId);
+      assert.ok(
+        text && text.includes(String(stamp)),
+        `sticker text persisted to server, got: "${text?.slice(0, 40)}"`
+      );
+    }
+  });
+
+  it('batch + flush is faster than N writes with full sync (via waitForYjsSync back-compat)', async () => {
+    // This test compares two patterns:
+    //   A) N × addSimpleText (flushNow only, fast) + 1 × flushBoard  ← Option B pattern
+    //   B) N × [addSimpleText + waitForYjsSync]                       ← old pattern (simulated)
+    //
+    // We can't call waitForYjsSync directly (it's not exported), so we simulate
+    // the old pattern by calling flushBoard after EACH write — which is strictly
+    // slower than the old waitForYjsSync (extra session acquire/release), so if
+    // B-beats-A holds here it definitely holds for the real old behavior.
+    const N = 4;
+    const stamp = Date.now();
+
+    // --- Pattern A: batch writes + one flush at the end ---
+    const tA = Date.now();
+    for (let i = 0; i < N; i++) {
+      await holst.addSimpleText(BOARD_ID, {
+        text: `perf-A ${stamp} #${i}`,
+        x: 45000 + i * 100,
+        y: 45000,
+      });
+    }
+    await holst.flushBoard(BOARD_ID);
+    const msA = Date.now() - tA;
+    timings[`perf pattern A: ${N} writes + 1 flush`] = msA;
+
+    // --- Pattern B: flush after each write (simulates old per-call sync) ---
+    const tB = Date.now();
+    for (let i = 0; i < N; i++) {
+      await holst.addSimpleText(BOARD_ID, {
+        text: `perf-B ${stamp} #${i}`,
+        x: 46000 + i * 100,
+        y: 46000,
+      });
+      await holst.flushBoard(BOARD_ID); // strictly slower than old waitForYjsSync
+    }
+    const msB = Date.now() - tB;
+    timings[`perf pattern B: ${N} × (write + flush)`] = msB;
+
+    console.log(
+      `  perf: A (batch+flush) = ${msA}ms, B (per-call flush) = ${msB}ms, ` +
+      `speedup = ${(msB / msA).toFixed(1)}x`
+    );
+
+    // Pattern A should be faster than pattern B.
+    // We don't assert a strict multiplier (CI/board variance), just A < B.
+    assert.ok(
+      msA < msB,
+      `batch+flush (${msA}ms) should be faster than per-call flush (${msB}ms)`
+    );
+  });
+});
