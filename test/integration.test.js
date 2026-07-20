@@ -988,3 +988,117 @@ describe('holst_flush_board (Option B: batch + flush)', skip, () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// holst_add_objects — Option A bulk creation
+// ---------------------------------------------------------------------------
+
+describe('holst_add_objects (Option A: bulk creation)', skip, () => {
+  it('creates N mixed objects in one call and they persist to server', async () => {
+    const stamp = Date.now();
+    const items = [
+      { type: 'simple-text', x: 50000, y: 50000, text: `bulk-title ${stamp}` },
+      { type: 'sticker', x: 50200, y: 50200, width: 192, height: 192, text: `bulk-sticker ${stamp}` },
+      { type: 'sticker', x: 50400, y: 50200, width: 192, height: 192, text: `bulk-sticker2 ${stamp}` },
+      { type: 'simple-text', x: 50600, y: 50000, text: `bulk-label ${stamp}` },
+    ];
+    const N = items.length;
+
+    const before = await holst.getBoardContent(BOARD_ID);
+    const beforeCount = countObjects(before.content);
+
+    const result = await timed('add_objects: 4 mixed items', () =>
+      holst.addObjects(BOARD_ID, items)
+    )();
+
+    assert.ok(result.ok, 'addObjects returns ok');
+    assert.equal(result.count, N, `count is ${N}`);
+    assert.equal(result.created.length, N, `created array has ${N} entries`);
+
+    // Each created entry should have an id; text-bearing ones a docId
+    for (const c of result.created) {
+      assert.ok(c.id, 'created entry has id');
+      if (c.text != null) {
+        assert.ok(c.docId, 'text-bearing entry has docId');
+      }
+    }
+
+    // One flush to sync the batch, then verify server persistence
+    await holst.flushBoard(BOARD_ID);
+    await reloadFromServer();
+
+    const content = await holst.getBoardContent(BOARD_ID);
+    const afterCount = countObjects(content.content);
+    assert.equal(afterCount, beforeCount + N, `object count increased by ${N}`);
+
+    // Every created object should be present on the server with correct text
+    for (let i = 0; i < result.created.length; i++) {
+      const c = result.created[i];
+      const obj = findObjectById(content.content, c.id);
+      assert.ok(obj, `created object ${c.id} found in server-persisted content`);
+      assert.equal(obj.type, items[i].type, `object ${i} type matches`);
+      if (c.docId) {
+        const text = getDocText(content.content, c.docId);
+        assert.ok(
+          text && text.includes(String(stamp)),
+          `object ${i} text persisted to server, got: "${text?.slice(0, 40)}"`
+        );
+      }
+    }
+  });
+
+  it('rejects empty items array', async () => {
+    await assert.rejects(
+      () => holst.addObjects(BOARD_ID, []),
+      /non-empty array/,
+      'addObjects rejects empty array'
+    );
+  });
+
+  it('bulk addObjects is faster than N individual addSticker calls', async () => {
+    const N = 5;
+    const stamp = Date.now();
+
+    // --- Baseline: N individual addSticker calls + one flush ---
+    const t0 = Date.now();
+    for (let i = 0; i < N; i++) {
+      await holst.addSticker(BOARD_ID, {
+        text: `seq ${stamp} #${i}`,
+        x: 55000 + i * 200,
+        y: 55000,
+      });
+    }
+    await holst.flushBoard(BOARD_ID);
+    const sequentialMs = Date.now() - t0;
+    timings[`sequential: ${N} addSticker + flush`] = sequentialMs;
+
+    // --- Bulk: one addObjects call + one flush ---
+    const items = Array.from({ length: N }, (_, i) => ({
+      type: 'sticker',
+      x: 56000 + i * 200,
+      y: 56000,
+      width: 192,
+      height: 192,
+      text: `bulk ${stamp} #${i}`,
+    }));
+
+    const t1 = Date.now();
+    const result = await holst.addObjects(BOARD_ID, items);
+    await holst.flushBoard(BOARD_ID);
+    const bulkMs = Date.now() - t1;
+    timings[`bulk: 1 addObjects (${N} items) + flush`] = bulkMs;
+
+    console.log(
+      `  perf: sequential = ${sequentialMs}ms, bulk = ${bulkMs}ms, ` +
+      `speedup = ${(sequentialMs / bulkMs).toFixed(1)}x`
+    );
+
+    assert.equal(result.count, N, `bulk created ${N} objects`);
+    // Bulk should be faster. We don't assert a strict multiplier (board/network
+    // variance), just bulk < sequential.
+    assert.ok(
+      bulkMs < sequentialMs,
+      `bulk (${bulkMs}ms) should be faster than sequential (${sequentialMs}ms)`
+    );
+  });
+});

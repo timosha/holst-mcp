@@ -15,6 +15,7 @@ import {
   getBoardSummary,
   searchBoardText,
   addSticker,
+  addObjects,
   addShape,
   addSimpleText,
   addArrow,
@@ -102,6 +103,56 @@ const TOOLS = [
         height: { type: 'number', default: 192 },
       },
       required: ['boardId', 'text', 'x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'holst_add_objects',
+    description:
+      'Массовое создание объектов (стикеры, фигуры, текст, стрелки, фреймы, штампы) за один round-trip. ~10-20x быстрее, чем вызывать add_sticker / add_shape / и т.п. N раз. Используй для bulk-создания. Изменения отправляются сразу, но НЕ ждут подтверждения синхронизации — вызови holst_flush_board после серии записей. Для стрелок, ссылающихся на другие объекты, передай start/end с objectId в extraFields (сначала создай endpoints, затем стрелки отдельным вызовом).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        boardId: {
+          type: 'string',
+          description: 'ID доски (UUID).',
+        },
+        items: {
+          type: 'array',
+          description: 'Массив объектов для создания.',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['sticker', 'shape', 'simple-text', 'arrow', 'frame', 'stamp'],
+                description: 'Тип объекта.',
+              },
+              x: { type: 'number', description: 'Абсолютная X-координата на холсте.' },
+              y: { type: 'number', description: 'Абсолютная Y-координата на холсте.' },
+              width: { type: 'number', description: 'Ширина в px.' },
+              height: { type: 'number', description: 'Высота в px.' },
+              text: {
+                type: 'string',
+                description: 'Текст (для sticker/shape/simple-text). Опусти для arrow/frame/stamp.',
+              },
+              extraFields: {
+                type: 'object',
+                description:
+                  'Тип-специфичные поля. Примеры: ' +
+                  '{ shapeType: "round-rect", fillColor: { color: "blue6" }, strokeColor: { color: "gray12" }, strokeWidth: 2, fixedSize: true } для shape; ' +
+                  '{ labelText: "Sprint 1", fillColor: { color: "white3" } } для frame; ' +
+                  '{ arrowType: "straight", strokeColor: { color: "gray10" }, start: {...}, end: {...} } для arrow.',
+                additionalProperties: true,
+              },
+            },
+            required: ['type', 'x', 'y'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['boardId', 'items'],
       additionalProperties: false,
     },
   },
@@ -329,6 +380,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         break;
       case 'holst_add_sticker':
         result = await addSticker(args.boardId, args);
+        break;
+      case 'holst_add_objects':
+        result = await addObjects(args.boardId, args.items);
         break;
       case 'holst_update_text':
         result = await updateText(args.boardId, args.objectId, args.text);

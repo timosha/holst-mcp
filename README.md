@@ -22,12 +22,19 @@ MCP-сервер для работы с досками Holst.so через Claud
 ### Создание объектов
 | Тулза | Тип | Описание |
 |---|---|---|
+| `holst_add_objects` | любой | **Массовое создание** N объектов за один round-trip. ~10-20x быстрее, чем N отдельных вызовов. Рекомендуется для bulk-операций. |
 | `holst_add_sticker` | sticker | Жёлтый стикер 192x192 |
 | `holst_add_shape` | shape | Фигура с текстом: square, ellipse, roundedRectangle, basic-star и т.п. |
 | `holst_add_simple_text` | simple-text | Простой текстовый лейбл без фона |
 | `holst_add_arrow` | arrow | Стрелка между точками или объектами |
 | `holst_add_frame` | frame | Большой контейнер с подписью, садится под контент |
 | `holst_add_stamp` | stamp | Эмодзи / штамп 60x60 |
+
+> **Bulk-создание:** для размещения 5+ объектов вызови `holst_add_objects` один раз
+> вместо N отдельных `add_*`-тулз — это ~10-20x быстрее (один `evaluate`, один проход
+> `setDocumentText`, один `flushNow`). Для стрелок, ссылающихся на другие объекты,
+> нужен второй вызов: сначала создай endpoints, затем стрелки с `start`/`end.objectId`
+> в `extraFields`.
 
 ### Редактирование
 | Тулза | Описание |
@@ -223,6 +230,76 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 ```
 
 Возвращает `{ ok: true, id, documentId }`.
+
+### `holst_add_objects`
+Массовое создание объектов за один round-trip. ~10-20x быстрее, чем N отдельных
+`add_*`-вызовов: один `evaluate` создаёт все объекты, один проход `setDocumentText`
+расставляет тексты, один `flushNow` отправляет мутации.
+
+```json
+{
+  "boardId": "...",
+  "items": [
+    { "type": "simple-text", "x": 10000, "y": 8900, "text": "Agile Sprint Board" },
+    { "type": "frame", "x": 9900, "y": 9000, "width": 2400, "height": 1600,
+      "extraFields": { "labelText": "Sprint Board", "fillColor": { "color": "white3" } } },
+    { "type": "shape", "x": 10000, "y": 9100, "width": 360, "height": 56,
+      "text": "📋 BACKLOG",
+      "extraFields": { "shapeType": "round-rect", "fillColor": { "color": "gray6" },
+                       "strokeColor": { "color": "gray12" }, "strokeWidth": 2, "fixedSize": true } },
+    { "type": "sticker", "x": 10500, "y": 9200, "text": "задача 1" }
+  ]
+}
+```
+
+Каждый элемент `items`:
+- `type` (обяз.) — `sticker` | `shape` | `simple-text` | `arrow` | `frame` | `stamp`
+- `x`, `y` (обяз.) — абсолютные координаты на холсте
+- `width`, `height` (опц., по умолч. 192) — размер
+- `text` (опц.) — текст для text-bearing объектов (sticker/shape/simple-text)
+- `extraFields` (опц.) — тип-специфичные поля: `shapeType`, `fillColor`, `strokeColor`,
+  `strokeWidth`, `fixedSize` для shape; `labelText`, `fillColor` для frame; `arrowType`,
+  `start`, `end` для arrow и т.п.
+
+Возвращает:
+
+```json
+{
+  "ok": true,
+  "count": 4,
+  "created": [
+    { "index": 0, "id": "<uuid>", "docId": null, "text": null },
+    { "index": 1, "id": "<uuid>", "docId": null, "text": null },
+    { "index": 2, "id": "<uuid>", "docId": "<uuid>", "text": "📋 BACKLOG" },
+    { "index": 3, "id": "<uuid>", "docId": "<uuid>", "text": "задача 1" }
+  ]
+}
+```
+
+**Стрелки со ссылками на объекты:** arrow требует `start`/`end` с `objectId`. Создай
+endpoints первым вызовом `add_objects`, возьми `id` из ответа, затем вызови
+`add_objects` второй раз для стрелок:
+
+```json
+{
+  "boardId": "...",
+  "items": [
+    { "type": "arrow", "x": 10100, "y": 9128,
+      "extraFields": {
+        "arrowType": "straight",
+        "strokeColor": { "color": "gray10" },
+        "start": { "objectId": "<id из первого вызова>" },
+        "end":   { "objectId": "<id из первого вызова>" }
+      }
+    }
+  ]
+}
+```
+
+**Sync-семантика:** мутации отправляются через `flushNow`, но НЕ ждут подтверждения
+синхронизации. После серии `add_objects`-вызовов вызови `holst_flush_board` один раз
+перед чтением доски. Для очень больших батчей (сотни объектов) разбивай на порции
+по ~50 элементов, чтобы не раздувать payload evaluate.
 
 ### `holst_update_text`
 ```json

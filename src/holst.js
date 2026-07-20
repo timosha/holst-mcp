@@ -385,6 +385,109 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
 }
 
 /**
+ * Add multiple objects in a single round-trip. Accepts an array of item
+ * descriptors and returns `{ ok, created: [{ index, id, docId, text }], count }`.
+ *
+ * Each item has the shape:
+ *   {
+ *     type: 'sticker' | 'shape' | 'simple-text' | 'arrow' | 'frame' | 'stamp',
+ *     x, y, width?, height?,
+ *     text?: string,                 // for text-bearing objects
+ *     extraFields?: { ... }          // type-specific fields (shapeType, fillColor, etc.)
+ *   }
+ *
+ * This is ~10-20x faster than calling add_sticker / add_shape / ... N times,
+ * because it does ONE creation evaluate, ONE pass of setDocumentText, and
+ * ONE flushNow at the end — instead of N sync waits.
+ *
+ * Sync semantics (Option B): mutations are flushed via `flushNow` but NOT
+ * confirmed synced to the server when this returns. Callers that need to read
+ * back persisted state should follow with `flushBoard(boardId)`.
+ *
+ * For arrows that reference other objects, pass `start`/`end` with `objectId`
+ * refs via `extraFields`. The caller must create endpoints first, capture their
+ * ids, then call `addObjects` again for arrows.
+ *
+ * For very large batches (hundreds of objects) consider chunking at ~50 items
+ * per call to keep the eval payload sane.
+ */
+export async function addObjects(boardId, items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('addObjects: items must be a non-empty array');
+  }
+
+  invalidateBoardCache(boardId);
+  const session = await getBoardSession(boardId);
+  try {
+    // Step 1: ONE evaluate to create ALL objects.
+    // Each object gets a fresh UUID + (if it has text) a fresh docId.
+    // zIndex is assigned sequentially above the current max.
+    const created = await session.evaluate(
+      `(() => {
+        ${OBJECTS_HELPER}
+        try {
+          const objs = getObjectsAccessor();
+          const crypto = window.crypto || crypto;
+          const baseZ = objs.maxZ() + 1;
+          const out = [];
+          const items = ${JSON.stringify(items)};
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const id = crypto.randomUUID();
+            const needsDoc = it.text != null && it.text !== '';
+            const docId = needsDoc ? crypto.randomUUID() : null;
+
+            const fields = {
+              type: it.type,
+              documentId: docId,
+              position: { x: Number(it.x), y: Number(it.y) },
+              width: Number(it.width ?? 192),
+              height: Number(it.height ?? 192),
+              zIndex: baseZ + i,
+              created: { a: 0, t: Date.now() },
+              updated: null,
+              parentId: null,
+              ...(it.extraFields || {}),
+            };
+
+            // Sticker default: textScale
+            if (it.type === 'sticker' && !fields.textScale) {
+              fields.textScale = 0.7346875;
+            }
+
+            objs.add(fields, id);
+            out.push({ index: i, id, docId, text: it.text != null ? it.text : null });
+          }
+          return { ok: true, created: out };
+        } catch (e) {
+          return { __error: String(e), stack: e.stack };
+        }
+      })()`
+    );
+    if (created?.__error) {
+      throw new Error(created.__error + (created.stack ? '\n' + created.stack : ''));
+    }
+
+    // Step 2: ONE pass to set text on all text-bearing objects.
+    // setDocumentText already waits for each docId to materialise; calling
+    // it in a tight loop is fine because backendService.add() is sync.
+    for (const c of created.created) {
+      if (c.text != null && c.docId) {
+        await setDocumentText(session, c.docId, c.text);
+      }
+    }
+
+    // Step 3: ONE flush for the entire batch (fast return; client calls
+    // flushBoard if it needs sync confirmation — Option B contract).
+    await flushNow(session);
+
+    return { ok: true, created: created.created, count: created.created.length };
+  } finally {
+    await session.release();
+  }
+}
+
+/**
  * Update text on an existing sticker / shape / simple-text object.
  * Looks up the object's documentId and rewrites that document.
  */
