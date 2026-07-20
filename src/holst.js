@@ -385,6 +385,139 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
 }
 
 /**
+ * Object types accepted by addObjects. Keep in sync with the MCP schema in
+ * server.js (holst_add_objects.items.properties.type.enum).
+ */
+const ALLOWED_OBJECT_TYPES = new Set([
+  'sticker',
+  'shape',
+  'simple-text',
+  'arrow',
+  'frame',
+  'stamp',
+]);
+
+/**
+ * Core field names that addObjects always sets itself. extraFields may never
+ * override these — doing so previously let a malformed item clobber `type`
+ * and `position`, producing a corrupt object that crashed the board renderer.
+ */
+const RESERVED_FIELDS = new Set([
+  'type',
+  'documentId',
+  'position',
+  'width',
+  'height',
+  'zIndex',
+  'created',
+  'updated',
+  'parentId',
+]);
+
+/**
+ * Build the `fields` object for a single addObjects item, with validation.
+ *
+ * Pure function (no I/O, no side effects) so it can be unit-tested without a
+ * browser. The caller is responsible for generating the id, assigning the
+ * final zIndex (it needs the board's current maxZ), and calling objs.add().
+ *
+ * Validation (throws on violation):
+ *   - item.type must be one of ALLOWED_OBJECT_TYPES
+ *   - item.x and item.y must be finite numbers (rejects undefined, null, NaN,
+ *     strings, etc.) — this is the check that would have prevented the
+ *     2026-07-17 board corruption (position: { x: null, y: null })
+ *
+ * extraFields is sanitized: any reserved core field inside it is silently
+ * dropped, so callers cannot clobber `type` / `position` / `zIndex` / etc.
+ * Non-reserved fields (fillColor, shapeType, labelText, strokeColor, start,
+ * end, arrowType, data, ...) pass through.
+ *
+ * @param {object} item   — { type, x, y, width?, height?, text?, extraFields? }
+ * @param {number} zIndex — the zIndex to assign (caller computes baseZ + i)
+ * @returns {{ fields: object, docId: string|null, text: string|null }}
+ */
+export function buildObjectFields(item, zIndex) {
+  if (!item || typeof item !== 'object') {
+    throw new Error(`buildObjectFields: item must be an object, got ${typeof item}`);
+  }
+  if (!ALLOWED_OBJECT_TYPES.has(item.type)) {
+    throw new Error(
+      `buildObjectFields: invalid or missing type ${JSON.stringify(item.type)}; ` +
+        `allowed: ${[...ALLOWED_OBJECT_TYPES].join(', ')}`
+    );
+  }
+  // Validate x/y. We must reject null/undefined BEFORE Number() coercion,
+  // because Number(null) === 0 in JS — which would silently pass the
+  // Number.isFinite check below. That silent coercion is exactly what allowed
+  // the 2026-07-17 board corruption (position: { x: null, y: null } survived
+  // validation and crashed Firefox's renderer).
+  if (item.x == null) {
+    // catches both null and undefined (== null, not === null)
+    throw new Error(
+      `buildObjectFields: item.x must be a finite number, got ${JSON.stringify(item.x)} (type ${item.type})`
+    );
+  }
+  if (item.y == null) {
+    throw new Error(
+      `buildObjectFields: item.y must be a finite number, got ${JSON.stringify(item.y)} (type ${item.type})`
+    );
+  }
+  const x = Number(item.x);
+  const y = Number(item.y);
+  if (!Number.isFinite(x)) {
+    // catches NaN (from non-numeric strings), Infinity, etc.
+    throw new Error(
+      `buildObjectFields: item.x must be a finite number, got ${JSON.stringify(item.x)} (type ${item.type})`
+    );
+  }
+  if (!Number.isFinite(y)) {
+    throw new Error(
+      `buildObjectFields: item.y must be a finite number, got ${JSON.stringify(item.y)} (type ${item.type})`
+    );
+  }
+
+  const text = item.text != null && item.text !== '' ? String(item.text) : null;
+  // docId is generated page-side (crypto.randomUUID in the browser context),
+  // so we always return null here. The caller in addObjects assigns the real
+  // docId after generating it in the page eval.
+  const docId = null;
+  const width = Number(item.width ?? 192);
+  const height = Number(item.height ?? 192);
+
+  // Sanitize extraFields: drop any reserved core field. Core fields are set
+  // below AFTER the spread, so even if sanitizing missed one it would still
+  // be overridden — but dropping explicitly keeps the intent clear and the
+  // resulting object free of misleading duplicates.
+  const extra = item.extraFields && typeof item.extraFields === 'object' ? item.extraFields : {};
+  const safeExtra = {};
+  for (const k of Object.keys(extra)) {
+    if (!RESERVED_FIELDS.has(k)) safeExtra[k] = extra[k];
+  }
+
+  // Core fields are spread LAST so they always win, even if sanitizing were
+  // bypassed. This is the defensive fix for the clobbering bug.
+  const fields = {
+    ...safeExtra,
+    type: item.type,
+    documentId: docId,
+    position: { x, y },
+    width,
+    height,
+    zIndex,
+    created: { a: 0, t: Date.now() },
+    updated: null,
+    parentId: null,
+  };
+
+  // Sticker default: textScale (preserve caller override from safeExtra)
+  if (item.type === 'sticker' && !fields.textScale) {
+    fields.textScale = 0.7346875;
+  }
+
+  return { fields, docId, text };
+}
+
+/**
  * Add multiple objects in a single round-trip. Accepts an array of item
  * descriptors and returns `{ ok, created: [{ index, id, docId, text }], count }`.
  *
@@ -410,11 +543,25 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
  *
  * For very large batches (hundreds of objects) consider chunking at ~50 items
  * per call to keep the eval payload sane.
+ *
+ * Validation: each item is validated by buildObjectFields (type enum, finite
+ * x/y, sanitized extraFields) BEFORE any page eval. Invalid items throw and
+ * no mutation reaches the board. This prevents the corrupt-object class of
+ * bug seen on 2026-07-17 (missing `type`, null coordinates).
  */
 export async function addObjects(boardId, items) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new Error('addObjects: items must be a non-empty array');
   }
+
+  // Pre-build fields in Node (validates + sanitizes). We don't know baseZ
+  // until the page tells us maxZ(), so we leave zIndex out here and assign
+  // it page-side. We pass the pre-built fields (minus zIndex/created, which
+  // are page-side concerns) as a JSON payload.
+  const built = items.map((it, i) => {
+    const { fields, text } = buildObjectFields(it, 0); // zIndex placeholder
+    return { index: i, fields, text };
+  });
 
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
@@ -422,6 +569,12 @@ export async function addObjects(boardId, items) {
     // Step 1: ONE evaluate to create ALL objects.
     // Each object gets a fresh UUID + (if it has text) a fresh docId.
     // zIndex is assigned sequentially above the current max.
+    //
+    // Field building (validation + extraFields sanitizing) already happened
+    // in Node. The page only assigns id, docId, zIndex, created.t, documentId
+    // (the page-context bits) and calls objs.add(). Core fields (type,
+    // position, width, height, parentId, updated) come straight from the
+    // pre-built fields and cannot be clobbered.
     const created = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
@@ -430,33 +583,23 @@ export async function addObjects(boardId, items) {
           const crypto = window.crypto || crypto;
           const baseZ = objs.maxZ() + 1;
           const out = [];
-          const items = ${JSON.stringify(items)};
-          for (let i = 0; i < items.length; i++) {
-            const it = items[i];
+          const built = ${JSON.stringify(built)};
+          const now = Date.now();
+          for (let i = 0; i < built.length; i++) {
+            const b = built[i];
             const id = crypto.randomUUID();
-            const needsDoc = it.text != null && it.text !== '';
+            const needsDoc = b.text != null && b.text !== '';
             const docId = needsDoc ? crypto.randomUUID() : null;
 
             const fields = {
-              type: it.type,
-              documentId: docId,
-              position: { x: Number(it.x), y: Number(it.y) },
-              width: Number(it.width ?? 192),
-              height: Number(it.height ?? 192),
-              zIndex: baseZ + i,
-              created: { a: 0, t: Date.now() },
-              updated: null,
-              parentId: null,
-              ...(it.extraFields || {}),
+              ...b.fields,
+              documentId: docId,           // page-side: fresh UUID per text-bearing object
+              zIndex: baseZ + b.index,     // page-side: real zIndex based on current maxZ
+              created: { a: 0, t: now },   // page-side: timestamp near objs.add() call
             };
 
-            // Sticker default: textScale
-            if (it.type === 'sticker' && !fields.textScale) {
-              fields.textScale = 0.7346875;
-            }
-
             objs.add(fields, id);
-            out.push({ index: i, id, docId, text: it.text != null ? it.text : null });
+            out.push({ index: b.index, id, docId, text: b.text != null ? b.text : null });
           }
           return { ok: true, created: out };
         } catch (e) {

@@ -11,6 +11,7 @@ import {
   buildBoardSummary,
   searchInBoardContent,
 } from '../src/logic.js';
+import { buildObjectFields } from '../src/holst.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -164,6 +165,323 @@ describe('flattenBoardItems', () => {
     const items = flattenBoardItems(board);
     assert.equal(items[0].x, 0);
     assert.equal(items[0].y, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// buildObjectFields
+// ---------------------------------------------------------------------------
+//
+// Regression coverage for the 2026-07-17 board-corruption bug, where an item
+// with missing `type` and null `x`/`y` produced a malformed object that
+// crashed Firefox's renderer. buildObjectFields must reject such inputs and
+// must never let extraFields clobber core fields.
+
+describe('buildObjectFields', () => {
+  // --- happy paths: each object type produces correct fields ---
+
+  it('builds a sticker with default textScale', () => {
+    const { fields, docId, text } = buildObjectFields(
+      { type: 'sticker', x: 100, y: 200, text: 'hello' },
+      5
+    );
+    assert.equal(fields.type, 'sticker');
+    assert.deepEqual(fields.position, { x: 100, y: 200 });
+    assert.equal(fields.width, 192);
+    assert.equal(fields.height, 192);
+    assert.equal(fields.zIndex, 5);
+    assert.equal(fields.textScale, 0.7346875);
+    assert.equal(fields.updated, null);
+    assert.equal(fields.parentId, null);
+    assert.equal(docId, null); // real docId is generated page-side
+    assert.equal(text, 'hello');
+    assert.ok(fields.created && typeof fields.created.t === 'number');
+  });
+
+  it('builds a shape with extraFields (shapeType, fillColor, strokeColor)', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'shape',
+        x: 10,
+        y: 20,
+        width: 240,
+        height: 48,
+        extraFields: {
+          shapeType: 'round-rect',
+          fillColor: { color: 'blue6' },
+          strokeColor: { color: 'gray12' },
+          strokeWidth: 2,
+          fixedSize: true,
+        },
+      },
+      1
+    );
+    assert.equal(fields.type, 'shape');
+    assert.equal(fields.shapeType, 'round-rect');
+    assert.deepEqual(fields.fillColor, { color: 'blue6' });
+    assert.deepEqual(fields.strokeColor, { color: 'gray12' });
+    assert.equal(fields.strokeWidth, 2);
+    assert.equal(fields.fixedSize, true);
+    assert.equal(fields.width, 240);
+    assert.equal(fields.height, 48);
+    assert.equal(fields.zIndex, 1);
+  });
+
+  it('builds a frame with labelText and fillColor from extraFields', () => {
+    const { fields, text } = buildObjectFields(
+      {
+        type: 'frame',
+        x: 1000,
+        y: 1000,
+        extraFields: { labelText: 'Sprint 1', fillColor: { color: 'white3' } },
+      },
+      10
+    );
+    assert.equal(fields.type, 'frame');
+    assert.deepEqual(fields.position, { x: 1000, y: 1000 });
+    assert.equal(fields.labelText, 'Sprint 1');
+    assert.deepEqual(fields.fillColor, { color: 'white3' });
+    // frames default to 192x192 (addObjects default); addFrame() sets 800x600
+    // itself — addObjects does not know per-type defaults.
+    assert.equal(fields.width, 192);
+    assert.equal(fields.height, 192);
+    assert.equal(fields.zIndex, 10);
+    assert.equal(text, null); // frames have no document text
+  });
+
+  it('builds an arrow with start/end in extraFields', () => {
+    const { fields, text } = buildObjectFields(
+      {
+        type: 'arrow',
+        x: 0,
+        y: 0,
+        extraFields: {
+          arrowType: 'straight',
+          strokeColor: { color: 'gray10' },
+          start: { objectId: 'a', relativePoint: { x: 1, y: 0.5 } },
+          end: { objectId: 'b', relativePoint: { x: 0, y: 0.5 } },
+        },
+      },
+      3
+    );
+    assert.equal(fields.type, 'arrow');
+    assert.equal(fields.arrowType, 'straight');
+    assert.deepEqual(fields.strokeColor, { color: 'gray10' });
+    assert.deepEqual(fields.start.objectId, 'a');
+    assert.deepEqual(fields.end.objectId, 'b');
+    assert.equal(text, null);
+  });
+
+  it('builds a simple-text and a stamp', () => {
+    const { fields: textFields, text: t1 } = buildObjectFields(
+      { type: 'simple-text', x: 5, y: 6, text: 'label' },
+      0
+    );
+    assert.equal(textFields.type, 'simple-text');
+    assert.deepEqual(textFields.position, { x: 5, y: 6 });
+    assert.equal(t1, 'label');
+
+    const { fields: stampFields, text: t2 } = buildObjectFields(
+      { type: 'stamp', x: 7, y: 8, extraFields: { data: { type: 'textStamp', text: '🔥' } } },
+      0
+    );
+    assert.equal(stampFields.type, 'stamp');
+    assert.deepEqual(stampFields.data, { type: 'textStamp', text: '🔥' });
+    assert.equal(t2, null);
+  });
+
+  // --- validation: the regression cases ---
+
+  it('throws on missing type', () => {
+    assert.throws(
+      () => buildObjectFields({ x: 0, y: 0 }, 0),
+      /invalid or missing type/
+    );
+  });
+
+  it('throws on invalid type', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'button', x: 0, y: 0 }, 0),
+      /invalid or missing type "button"/
+    );
+  });
+
+  it('throws on null x (the exact 2026-07-17 corruption case)', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'frame', x: null, y: null }, 0),
+      /item\.x must be a finite number, got null/
+    );
+  });
+
+  it('throws on null y even when x is valid', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: 100, y: null }, 0),
+      /item\.y must be a finite number, got null/
+    );
+  });
+
+  it('throws on null x even when y is valid', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: null, y: 100 }, 0),
+      /item\.x must be a finite number, got null/
+    );
+  });
+
+  it('throws on undefined x (Number(undefined) === NaN case)', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: undefined, y: 0 }, 0),
+      /item\.x must be a finite number, got undefined/
+    );
+  });
+
+  it('throws on undefined y', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: 10 }, 0),
+      /item\.y must be a finite number, got undefined/
+    );
+  });
+
+  it('throws on NaN x (Number(undefined) case)', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: undefined, y: 0 }, 0),
+      /item\.x must be a finite number, got undefined/
+    );
+  });
+
+  it('throws on string x', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: 'abc', y: 0 }, 0),
+      /item\.x must be a finite number, got "abc"/
+    );
+  });
+
+  it('throws on Infinity x', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: Infinity, y: 0 }, 0),
+      /item\.x must be a finite number/
+    );
+  });
+
+  it('throws on non-object item', () => {
+    assert.throws(() => buildObjectFields(null, 0), /item must be an object/);
+    assert.throws(() => buildObjectFields('sticker', 0), /item must be an object/);
+    assert.throws(() => buildObjectFields(undefined, 0), /item must be an object/);
+  });
+
+  // --- extraFields sanitizing: core fields cannot be clobbered ---
+
+  it('strips `type` from extraFields (core wins)', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'sticker',
+        x: 0,
+        y: 0,
+        extraFields: { type: 'shape' }, // attempt to clobber
+      },
+      0
+    );
+    assert.equal(fields.type, 'sticker', 'core type must win');
+  });
+
+  it('strips `position` from extraFields (core wins)', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'sticker',
+        x: 100,
+        y: 200,
+        extraFields: { position: { x: null, y: null } }, // the exact corruption payload
+      },
+      0
+    );
+    assert.deepEqual(fields.position, { x: 100, y: 200 }, 'core position must win');
+  });
+
+  it('strips zIndex, width, height, documentId, created, updated, parentId from extraFields', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'sticker',
+        x: 1,
+        y: 2,
+        width: 50,
+        height: 60,
+        extraFields: {
+          zIndex: 999,
+          width: 666,
+          height: 777,
+          documentId: 'fake',
+          created: { a: 1, t: 1 },
+          updated: { a: 1, t: 1 },
+          parentId: 'fake-parent',
+        },
+      },
+      42
+    );
+    assert.equal(fields.zIndex, 42, 'core zIndex must win');
+    assert.equal(fields.width, 50, 'core width (from item) must win');
+    assert.equal(fields.height, 60, 'core height (from item) must win');
+    assert.equal(fields.documentId, null, 'documentId is page-side, must be null here');
+    assert.equal(fields.parentId, null, 'parentId must be null');
+    assert.equal(fields.updated, null, 'updated must be null');
+    assert.ok(fields.created && fields.created.a === 0, 'created must be core value');
+  });
+
+  it('preserves non-reserved extraFields (fillColor, strokeColor, labelText, etc.)', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'shape',
+        x: 0,
+        y: 0,
+        extraFields: {
+          fillColor: { color: 'red6' },
+          strokeColor: { color: 'gray12' },
+          strokeWidth: 4,
+          shapeType: 'circle',
+          fixedSize: false,
+          labelText: 'keep me',
+        },
+      },
+      0
+    );
+    assert.deepEqual(fields.fillColor, { color: 'red6' });
+    assert.deepEqual(fields.strokeColor, { color: 'gray12' });
+    assert.equal(fields.strokeWidth, 4);
+    assert.equal(fields.shapeType, 'circle');
+    assert.equal(fields.fixedSize, false);
+    assert.equal(fields.labelText, 'keep me');
+  });
+
+  it('handles missing extraFields gracefully', () => {
+    const { fields } = buildObjectFields({ type: 'sticker', x: 0, y: 0 }, 0);
+    assert.equal(fields.type, 'sticker');
+    assert.deepEqual(fields.position, { x: 0, y: 0 });
+    assert.equal(fields.textScale, 0.7346875);
+  });
+
+  it('handles non-object extraFields gracefully', () => {
+    const { fields } = buildObjectFields(
+      { type: 'sticker', x: 0, y: 0, extraFields: 'garbage' },
+      0
+    );
+    assert.equal(fields.type, 'sticker');
+    assert.deepEqual(fields.position, { x: 0, y: 0 });
+  });
+
+  it('preserves caller-supplied textScale for sticker (does not overwrite)', () => {
+    const { fields } = buildObjectFields(
+      { type: 'sticker', x: 0, y: 0, extraFields: { textScale: 1.0 } },
+      0
+    );
+    assert.equal(fields.textScale, 1.0, 'caller override must win');
+  });
+
+  it('coerces numeric-string x/y that parse finite (e.g. "100")', () => {
+    // Number("100") === 100, which is finite — accepted. This is the existing
+    // coercion behavior; the check is finite-ness, not strict typeof === 'number'.
+    const { fields } = buildObjectFields(
+      { type: 'sticker', x: '100', y: '200' },
+      0
+    );
+    assert.deepEqual(fields.position, { x: 100, y: 200 });
   });
 });
 
