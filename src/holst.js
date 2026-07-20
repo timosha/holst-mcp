@@ -476,7 +476,7 @@ export function buildObjectFields(item, zIndex) {
     );
   }
 
-  const text = item.text != null && item.text !== '' ? String(item.text) : null;
+  let text = item.text != null && item.text !== '' ? String(item.text) : null;
   // docId is generated page-side (crypto.randomUUID in the browser context),
   // so we always return null here. The caller in addObjects assigns the real
   // docId after generating it in the page eval.
@@ -492,6 +492,24 @@ export function buildObjectFields(item, zIndex) {
   const safeExtra = {};
   for (const k of Object.keys(extra)) {
     if (!RESERVED_FIELDS.has(k)) safeExtra[k] = extra[k];
+  }
+
+  // Per-type required-field validation and convenience normalization.
+  // The dedicated add* functions (addStamp, addShape, addArrow, addFrame)
+  // always set these fields with defaults; addObjects previously did NOT,
+  // so a stamp item without `data`, a shape without `shapeType`, etc. would
+  // produce a malformed object that crashed the board renderer. This block
+  // closes that gap: it either fills in sensible defaults (matching the
+  // dedicated functions) or throws when a required field is genuinely missing.
+  validateAndNormalizeTypeFields(item.type, safeExtra, text);
+
+  // Stamps carry their content in `data.text`, never in a Yjs document
+  // (addStamp never calls setDocumentText). If the caller used the top-level
+  // `text` convenience form, validateAndNormalizeTypeFields already folded it
+  // into `data.text` — so we must clear `text` here to prevent addObjects
+  // from creating a spurious document for the stamp.
+  if (item.type === 'stamp') {
+    text = null;
   }
 
   // Core fields are spread LAST so they always win, even if sanitizing were
@@ -515,6 +533,128 @@ export function buildObjectFields(item, zIndex) {
   }
 
   return { fields, docId, text };
+}
+
+/**
+ * Per-type required-field validation and convenience normalization for
+ * buildObjectFields. Mutates `safeExtra` in place to fill in defaults that
+ * the dedicated add* functions would have set.
+ *
+ * Throws on genuinely missing required fields. The goal is parity with the
+ * dedicated functions: if addStamp always sets `data`, then addObjects must
+ * too — either from the caller's extraFields, from the convenience `text`
+ * shorthand, or by throwing.
+ *
+ * @param {string} type      — one of ALLOWED_OBJECT_TYPES
+ * @param {object} safeExtra — sanitized extraFields (mutated in place)
+ * @param {string|null} text — the item's text (for stamp convenience form)
+ */
+function validateAndNormalizeTypeFields(type, safeExtra, text) {
+  switch (type) {
+    case 'stamp': {
+      // addStamp sets: data: { type: stampType, text }
+      // Convenience: if caller put emoji in top-level `text` (natural shape
+      // for stamps) and didn't pass `data`, build it from `text`.
+      if (safeExtra.data == null) {
+        if (text != null) {
+          safeExtra.data = { type: 'textStamp', text };
+        } else {
+          throw new Error(
+            'buildObjectFields: stamp requires `data` in extraFields ' +
+              '(e.g. { data: { type: "textStamp", text: "🔥" } }) or a top-level `text` field; got neither'
+          );
+        }
+      } else if (
+        typeof safeExtra.data !== 'object' ||
+        safeExtra.data == null ||
+        typeof safeExtra.data.text !== 'string'
+      ) {
+        throw new Error(
+          `buildObjectFields: stamp.data must be { type: string, text: string }, got ${JSON.stringify(safeExtra.data)}`
+        );
+      }
+      break;
+    }
+    case 'shape': {
+      // addShape defaults: shapeType='square', fillColor='white6',
+      // strokeColor='gray12', strokeWidth=2, fixedSize=true.
+      if (safeExtra.shapeType == null) safeExtra.shapeType = 'square';
+      if (typeof safeExtra.shapeType !== 'string') {
+        throw new Error(
+          `buildObjectFields: shape.shapeType must be a string, got ${JSON.stringify(safeExtra.shapeType)}`
+        );
+      }
+      break;
+    }
+    case 'arrow': {
+      // addArrow requires start and end. It also normalizes endpoints
+      // (fills point/relativePoint/control); we mirror that here so arrows
+      // via addObjects behave like arrows via addArrow.
+      if (!safeExtra.start || typeof safeExtra.start !== 'object') {
+        throw new Error(
+          'buildObjectFields: arrow requires `start` in extraFields ' +
+            '({ x, y } or { objectId, relativePoint: {x, y} })'
+        );
+      }
+      if (!safeExtra.end || typeof safeExtra.end !== 'object') {
+        throw new Error(
+          'buildObjectFields: arrow requires `end` in extraFields ' +
+            '({ x, y } or { objectId, relativePoint: {x, y} })'
+        );
+      }
+      safeExtra.start = normalizeArrowEndpoint(safeExtra.start);
+      safeExtra.end = normalizeArrowEndpoint(safeExtra.end);
+      if (safeExtra.arrowType == null) safeExtra.arrowType = 'elbow';
+      break;
+    }
+    case 'frame': {
+      // addFrame defaults: labelText='Frame', fillColor='white3'.
+      if (safeExtra.labelText == null) safeExtra.labelText = 'Frame';
+      if (typeof safeExtra.labelText !== 'string') {
+        throw new Error(
+          `buildObjectFields: frame.labelText must be a string, got ${JSON.stringify(safeExtra.labelText)}`
+        );
+      }
+      break;
+    }
+    // sticker and simple-text have no type-specific required fields beyond core.
+    case 'sticker':
+    case 'simple-text':
+      break;
+    default:
+      // Unreachable: type already validated against ALLOWED_OBJECT_TYPES.
+      throw new Error(`buildObjectFields: unhandled type ${JSON.stringify(type)}`);
+  }
+}
+
+/**
+ * Normalize an arrow endpoint to the full Holst shape, matching addArrow's
+ * page-side normalize() function. Free point: { x, y } → { point, relativePoint:{0,0}, control:null }.
+ * Object-attached: { objectId, relativePoint } → { objectId, point:{0,0}, relativePoint, control:null }.
+ *
+ * @param {object} ep — raw endpoint from the caller
+ * @returns {object} normalized endpoint
+ */
+function normalizeArrowEndpoint(ep) {
+  if (ep.objectId != null) {
+    return {
+      objectId: ep.objectId,
+      point: ep.point || { x: 0, y: 0 },
+      relativePoint: ep.relativePoint || { x: 0.5, y: 0.5 },
+      control: ep.control ?? null,
+    };
+  }
+  // Free point: must have numeric x, y.
+  if (ep.x == null || ep.y == null) {
+    throw new Error(
+      `buildObjectFields: arrow endpoint must have either { objectId, relativePoint } or { x, y }; got ${JSON.stringify(ep)}`
+    );
+  }
+  return {
+    point: { x: Number(ep.x), y: Number(ep.y) },
+    relativePoint: { x: 0, y: 0 },
+    control: null,
+  };
 }
 
 /**

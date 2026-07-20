@@ -483,6 +483,302 @@ describe('buildObjectFields', () => {
     );
     assert.deepEqual(fields.position, { x: 100, y: 200 });
   });
+
+  // --- per-type required-field validation (the stamp `data` regression) ---
+  //
+  // These mirror the defaults the dedicated add* functions (addStamp, addShape,
+  // addArrow, addFrame) set themselves. addObjects previously skipped these,
+  // so a stamp without `data` / shape without `shapeType` / etc. produced a
+  // malformed object that crashed Firefox. buildObjectFields must either fill
+  // in the default or throw.
+
+  describe('stamp `data` validation', () => {
+    it('builds a stamp from `data` in extraFields', () => {
+      const { fields, text } = buildObjectFields(
+        {
+          type: 'stamp',
+          x: 10,
+          y: 20,
+          extraFields: { data: { type: 'textStamp', text: '🔥' } },
+        },
+        0
+      );
+      assert.deepEqual(fields.data, { type: 'textStamp', text: '🔥' });
+      assert.equal(text, null, 'stamp has no document text');
+    });
+
+    it('builds a stamp from top-level `text` (convenience form)', () => {
+      // The natural caller shape: { type: 'stamp', x, y, text: '🔥' }.
+      // buildObjectFields should auto-construct data: { type: 'textStamp', text }.
+      const { fields, text } = buildObjectFields(
+        { type: 'stamp', x: 10, y: 20, text: '🔥' },
+        0
+      );
+      assert.deepEqual(fields.data, { type: 'textStamp', text: '🔥' });
+      assert.equal(text, null, 'text is folded into data, not kept as document text');
+    });
+
+    it('throws when stamp has neither `data` nor `text` (the 2026-07-17 regression)', () => {
+      assert.throws(
+        () => buildObjectFields({ type: 'stamp', x: 10, y: 20 }, 0),
+        /stamp requires `data` in extraFields .* or a top-level `text` field; got neither/
+      );
+    });
+
+    it('throws when stamp.data is not { type, text }', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'stamp', x: 0, y: 0, extraFields: { data: 'garbage' } },
+            0
+          ),
+        /stamp\.data must be \{ type: string, text: string \}/
+      );
+    });
+
+    it('throws when stamp.data is an object without text', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'stamp', x: 0, y: 0, extraFields: { data: { type: 'textStamp' } } },
+            0
+          ),
+        /stamp\.data must be \{ type: string, text: string \}/
+      );
+    });
+
+    it('prefers explicit `data` over convenience `text` when both are present', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'stamp',
+          x: 0,
+          y: 0,
+          text: 'ignored',
+          extraFields: { data: { type: 'textStamp', text: 'used' } },
+        },
+        0
+      );
+      assert.deepEqual(fields.data, { type: 'textStamp', text: 'used' });
+    });
+  });
+
+  describe('shape `shapeType` validation', () => {
+    it('defaults shapeType to "square" when not provided (matches addShape)', () => {
+      const { fields } = buildObjectFields(
+        { type: 'shape', x: 0, y: 0, extraFields: { fillColor: { color: 'white6' } } },
+        0
+      );
+      assert.equal(fields.shapeType, 'square');
+      assert.deepEqual(fields.fillColor, { color: 'white6' });
+    });
+
+    it('preserves caller-supplied shapeType', () => {
+      const { fields } = buildObjectFields(
+        { type: 'shape', x: 0, y: 0, extraFields: { shapeType: 'round-rect' } },
+        0
+      );
+      assert.equal(fields.shapeType, 'round-rect');
+    });
+
+    it('throws when shapeType is not a string', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'shape', x: 0, y: 0, extraFields: { shapeType: 42 } },
+            0
+          ),
+        /shape\.shapeType must be a string/
+      );
+    });
+  });
+
+  describe('arrow `start`/`end` validation', () => {
+    it('normalizes object-attached endpoints (fills point, relativePoint, control)', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'arrow',
+          x: 0,
+          y: 0,
+          extraFields: {
+            start: { objectId: 'a', relativePoint: { x: 1, y: 0.5 } },
+            end: { objectId: 'b', relativePoint: { x: 0, y: 0.5 } },
+          },
+        },
+        0
+      );
+      assert.deepEqual(fields.start, {
+        objectId: 'a',
+        point: { x: 0, y: 0 },
+        relativePoint: { x: 1, y: 0.5 },
+        control: null,
+      });
+      assert.deepEqual(fields.end, {
+        objectId: 'b',
+        point: { x: 0, y: 0 },
+        relativePoint: { x: 0, y: 0.5 },
+        control: null,
+      });
+    });
+
+    it('normalizes free-point endpoints ({ x, y } → point + relativePoint:{0,0})', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'arrow',
+          x: 0,
+          y: 0,
+          extraFields: {
+            start: { x: 100, y: 200 },
+            end: { x: 300, y: 400 },
+          },
+        },
+        0
+      );
+      assert.deepEqual(fields.start, {
+        point: { x: 100, y: 200 },
+        relativePoint: { x: 0, y: 0 },
+        control: null,
+      });
+      assert.deepEqual(fields.end, {
+        point: { x: 300, y: 400 },
+        relativePoint: { x: 0, y: 0 },
+        control: null,
+      });
+    });
+
+    it('defaults object-attached relativePoint to {0.5, 0.5} (matches addArrow)', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'arrow',
+          x: 0,
+          y: 0,
+          extraFields: {
+            start: { objectId: 'a' },
+            end: { objectId: 'b' },
+          },
+        },
+        0
+      );
+      assert.deepEqual(fields.start.relativePoint, { x: 0.5, y: 0.5 });
+      assert.deepEqual(fields.end.relativePoint, { x: 0.5, y: 0.5 });
+    });
+
+    it('defaults arrowType to "elbow" when not provided (matches addArrow)', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'arrow',
+          x: 0,
+          y: 0,
+          extraFields: { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } },
+        },
+        0
+      );
+      assert.equal(fields.arrowType, 'elbow');
+    });
+
+    it('throws when start is missing', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'arrow', x: 0, y: 0, extraFields: { end: { x: 1, y: 1 } } },
+            0
+          ),
+        /arrow requires `start` in extraFields/
+      );
+    });
+
+    it('throws when end is missing', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'arrow', x: 0, y: 0, extraFields: { start: { x: 0, y: 0 } } },
+            0
+          ),
+        /arrow requires `end` in extraFields/
+      );
+    });
+
+    it('throws when free-point endpoint is missing x/y', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            {
+              type: 'arrow',
+              x: 0,
+              y: 0,
+              extraFields: { start: { x: 0 }, end: { x: 1, y: 1 } },
+            },
+            0
+          ),
+        /arrow endpoint must have either \{ objectId, relativePoint \} or \{ x, y \}/
+      );
+    });
+
+    it('preserves caller-supplied arrowType and strokeColor', () => {
+      const { fields } = buildObjectFields(
+        {
+          type: 'arrow',
+          x: 0,
+          y: 0,
+          extraFields: {
+            start: { x: 0, y: 0 },
+            end: { x: 1, y: 1 },
+            arrowType: 'straight',
+            strokeColor: { color: 'gray10' },
+          },
+        },
+        0
+      );
+      assert.equal(fields.arrowType, 'straight');
+      assert.deepEqual(fields.strokeColor, { color: 'gray10' });
+    });
+  });
+
+  describe('frame `labelText` validation', () => {
+    it('defaults labelText to "Frame" when not provided (matches addFrame)', () => {
+      const { fields } = buildObjectFields(
+        { type: 'frame', x: 1000, y: 1000, extraFields: { fillColor: { color: 'white3' } } },
+        0
+      );
+      assert.equal(fields.labelText, 'Frame');
+      assert.deepEqual(fields.fillColor, { color: 'white3' });
+    });
+
+    it('preserves caller-supplied labelText', () => {
+      const { fields } = buildObjectFields(
+        { type: 'frame', x: 0, y: 0, extraFields: { labelText: 'Sprint 1' } },
+        0
+      );
+      assert.equal(fields.labelText, 'Sprint 1');
+    });
+
+    it('throws when labelText is not a string', () => {
+      assert.throws(
+        () =>
+          buildObjectFields(
+            { type: 'frame', x: 0, y: 0, extraFields: { labelText: 42 } },
+            0
+          ),
+        /frame\.labelText must be a string/
+      );
+    });
+  });
+
+  describe('sticker and simple-text need no type-specific fields', () => {
+    it('sticker with only core fields is valid (textScale auto-defaulted)', () => {
+      const { fields } = buildObjectFields({ type: 'sticker', x: 0, y: 0 }, 0);
+      assert.equal(fields.type, 'sticker');
+      assert.equal(fields.textScale, 0.7346875);
+    });
+
+    it('simple-text with only core fields is valid', () => {
+      const { fields, text } = buildObjectFields(
+        { type: 'simple-text', x: 0, y: 0, text: 'hello' },
+        0
+      );
+      assert.equal(fields.type, 'simple-text');
+      assert.equal(text, 'hello');
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
