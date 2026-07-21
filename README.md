@@ -1,73 +1,75 @@
 # holst-mcp
 
-MCP-сервер для работы с досками Holst.so через Claude Code или любого другого MCP-клиента.
+[Русская версия](README.ru.md) | **English**
 
-У Holst нет публичного API, поэтому интеграция работает через живую браузерную сессию пользователя: MCP сам запускает persistent Chromium через Playwright, открывает веб-версию Holst, читает Bearer-токен из `localStorage` и выполняет операции в контексте страницы.
+An MCP server for working with Holst.so boards via Claude Code or any other MCP client.
 
-По умолчанию используется `https://app.holst.so`. Для внутреннего стенда можно задать `HOLST_BASE_URL=https://holst.domain.com`.
+Holst has no public API, so the integration works through the user's live browser session: the MCP server launches a persistent Chromium instance via Playwright, opens the Holst web app, reads the Bearer token from `localStorage`, and performs operations in the context of the page.
 
-## Что умеет
+By default, it uses `https://app.holst.so`. For an internal staging environment, set `HOLST_BASE_URL=https://holst.domain.com`.
 
-### Чтение
-| Тулза | Описание |
+## Capabilities
+
+### Reading
+| Tool | Description |
 |---|---|
-| `holst_whoami` | Проверка соединения и авторизации. Возвращает залогиненного пользователя. |
-| `holst_list_boards` | Список всех досок и папок во всех workspace'ах. |
-| `holst_get_board_content` | Полный сырой Yjs-дамп доски: все объекты + все документы. |
-| `holst_get_board_summary` | Структурированный markdown: стикеры сгруппированы по ближайшему shape-заголовку. |
-| `holst_search_text` | Текстовый поиск по всем объектам доски. |
+| `holst_whoami` | Verifies connection and authorization. Returns the logged-in user. |
+| `holst_list_boards` | Lists all boards and folders across all workspaces. |
+| `holst_get_board_content` | Full raw Yjs dump of a board: all objects + all documents. |
+| `holst_get_board_summary` | Structured markdown: stickers grouped by the nearest shape heading. |
+| `holst_search_text` | Full-text search across all objects on a board. |
 
-> **Note:** Создание досок не поддерживается через MCP. Создайте доску вручную в интерфейсе Holst, затем используйте `holst_list_boards` чтобы получить её ID.
+> **Note:** Creating boards via MCP is not supported. Create a board manually in the Holst UI, then use `holst_list_boards` to get its ID.
 
-### Создание объектов
-| Тулза | Тип | Описание |
+### Creating objects
+| Tool | Type | Description |
 |---|---|---|
-| `holst_add_objects` | любой | **Массовое создание** N объектов за один round-trip. ~10-20x быстрее, чем N отдельных вызовов. Рекомендуется для bulk-операций. |
-| `holst_add_sticker` | sticker | Жёлтый стикер 192x192 |
-| `holst_add_shape` | shape | Фигура с текстом: square, ellipse, roundedRectangle, basic-star и т.п. |
-| `holst_add_simple_text` | simple-text | Простой текстовый лейбл без фона |
-| `holst_add_arrow` | arrow | Стрелка между точками или объектами |
-| `holst_add_frame` | frame | Большой контейнер с подписью, садится под контент |
-| `holst_add_stamp` | stamp | Эмодзи / штамп 60x60 |
+| `holst_add_objects` | any | **Bulk creation** of N objects in a single round-trip. ~10-20x faster than N separate calls. Recommended for bulk operations. |
+| `holst_add_sticker` | sticker | Yellow sticker, 192x192 |
+| `holst_add_shape` | shape | A shape with text: square, ellipse, roundedRectangle, basic-star, etc. |
+| `holst_add_simple_text` | simple-text | A plain text label without a background |
+| `holst_add_arrow` | arrow | An arrow between points or objects |
+| `holst_add_frame` | frame | A large labeled container, placed under the content |
+| `holst_add_stamp` | stamp | An emoji / stamp, 60x60 |
 
-> **Bulk-создание:** для размещения 5+ объектов вызови `holst_add_objects` один раз
-> вместо N отдельных `add_*`-тулз — это ~10-20x быстрее (один `evaluate`, один проход
-> `setDocumentText`, один `flushNow`). Для стрелок, ссылающихся на другие объекты,
-> нужен второй вызов: сначала создай endpoints, затем стрелки с `start`/`end.objectId`
-> в `extraFields`.
+> **Bulk creation:** to place 5+ objects, call `holst_add_objects` once
+> instead of N separate `add_*` tools — this is ~10-20x faster (one `evaluate`, one pass
+> of `setDocumentText`, one `flushNow`). For arrows referencing other objects,
+> a second call is required: first create the endpoints, then the arrows with `start`/`end.objectId`
+> in `extraFields`.
 
-### Редактирование
-| Тулза | Описание |
+### Editing
+| Tool | Description |
 |---|---|
-| `holst_update_text` | Перезаписать текст в стикере / shape / simple-text |
-| `holst_move_object` | Переместить объект |
-| `holst_resize_object` | Изменить размер для shape/sticker |
-| `holst_set_color` | Установить fillColor / strokeColor |
-| `holst_delete_object` | Удалить объект |
-| `holst_flush_board` | Дождаться синхронизации pending-записей с сервером (см. ниже) |
+| `holst_update_text` | Overwrite text in a sticker / shape / simple-text |
+| `holst_move_object` | Move an object |
+| `holst_resize_object` | Resize a shape/sticker |
+| `holst_set_color` | Set fillColor / strokeColor |
+| `holst_delete_object` | Delete an object |
+| `holst_flush_board` | Wait for pending writes to sync with the server (see below) |
 
-Write-тулзы отправляют мутации сразу, но **не ждут подтверждения синхронизации**. Часть из них
-вызывает `flushNow()` (flush throttled updates + force WS sync, без poll) перед возвратом:
-`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
+Write tools send mutations immediately but **do not wait for sync confirmation**. Some of them
+call `flushNow()` (flush throttled updates + force WS sync, without polling) before returning:
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. The remaining write tools
 (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`,
-`delete_object`) отправляют мутацию через `backendService`/Yjs и возвращаются без какого-либо
-flush — для них `holst_flush_board` после серии вызовов **обязателен**, иначе throttled-обновления
-могут не уйти на сервер вовсе.
+`delete_object`) send the mutation via `backendService`/Yjs and return without any
+flush — for these, calling `holst_flush_board` after a series of calls is **mandatory**, otherwise
+throttled updates may never reach the server at all.
 
-После серии write-вызовов клиент должен вызвать `holst_flush_board` один раз, чтобы гарантировать,
-что изменения дошли до сервера перед чтением (`get_board_content`, `get_board_summary`,
-`search_text`) или завершением сессии.
+After a series of write calls, the client should call `holst_flush_board` once to guarantee
+that the changes have reached the server before reading (`get_board_content`, `get_board_summary`,
+`search_text`) or ending the session.
 
-Yjs в фоне мерджит concurrent-редактирование на других подключённых клиентах.
+Yjs merges concurrent edits from other connected clients in the background.
 
-## Требования
+## Requirements
 
 - macOS / Linux / Windows
 - Node.js >= 20
 - Playwright Chromium: `npx playwright install chromium`
-- Пользователь должен один раз залогиниться в открывшемся Chromium-профиле
+- The user must log in once in the opened Chromium profile
 
-## Установка
+## Installation
 
 ```bash
 cd ~/Developer/holst-mcp
@@ -76,7 +78,7 @@ npx playwright install chromium
 chmod +x bin/open-holst-browser.sh
 ```
 
-Зарегистрировать в MCP-клиенте:
+Register with an MCP client:
 
 ```json
 {
@@ -85,7 +87,7 @@ chmod +x bin/open-holst-browser.sh
       "command": "node",
       "args": ["/Users/user/Developer/holst-mcp/src/server.js"],
       "env": {
-        "HOLST_BASE_URL": "https://holst.сustom.com",
+        "HOLST_BASE_URL": "https://holst.custom.com",
         "HOLST_BROWSER_USER_DATA_DIR": "/Users/user/.holst-mcp/chromium-profile"
       }
     }
@@ -93,31 +95,31 @@ chmod +x bin/open-holst-browser.sh
 }
 ```
 
-## Настройки
+## Configuration
 
-| Переменная | По умолчанию | Описание |
+| Variable | Default | Description |
 |---|---|---|
-| `HOLST_BASE_URL` | `https://app.holst.so` | Базовый URL веб-приложения Holst. |
-| `HOLST_BROWSER_USER_DATA_DIR` | `/tmp/holst-mcp-browser-profile` | Persistent-профиль Chromium, где сохраняются cookies/localStorage/SSO. |
-| `HOLST_BROWSER_TIMEOUT_MS` | `180000` | Таймаут ожидания логина и загрузки доски. |
-| `HOLST_BROWSER_EXECUTABLE_PATH` | не задан | Опциональный путь к Chrome/Chromium/Yandex Browser. |
+| `HOLST_BASE_URL` | `https://app.holst.so` | Base URL of the Holst web app. |
+| `HOLST_BROWSER_USER_DATA_DIR` | `/tmp/holst-mcp-browser-profile` | Persistent Chromium profile where cookies/localStorage/SSO are stored. |
+| `HOLST_BROWSER_TIMEOUT_MS` | `180000` | Timeout for waiting on login and board loading. |
+| `HOLST_BROWSER_EXECUTABLE_PATH` | not set | Optional path to Chrome/Chromium/Yandex Browser. |
 
-Профиль браузера лучше хранить вне репозитория, с доступом только для текущего пользователя.
+It's best to keep the browser profile outside the repository, accessible only to the current user.
 
-## Логин и диагностика
+## Login and diagnostics
 
-Первый вызов любой тулзы откроет видимое окно Chromium. В нём нужно пройти обычный логин/SSO в Holst. После этого сессия сохраняется в `HOLST_BROWSER_USER_DATA_DIR`, и последующие вызовы переиспользуют её.
+The first call to any tool will open a visible Chromium window. You need to complete the usual Holst login/SSO inside it. After that, the session is saved in `HOLST_BROWSER_USER_DATA_DIR` and subsequent calls reuse it.
 
-Для ручного открытия того же профиля:
+To manually open the same profile:
 
 ```bash
 HOLST_BROWSER_USER_DATA_DIR=/Users/user/.holst-mcp/chromium-profile \
 bin/open-holst-browser.sh
 ```
 
-## Как это работает технически
+## How it works technically
 
-### Архитектура
+### Architecture
 
 ```text
 Claude Code
@@ -127,31 +129,31 @@ holst-mcp server (Node.js)
     | (Playwright)
     v
 Persistent Chromium profile
-    | (HTTPS + WSS, авторизованная сессия)
+    | (HTTPS + WSS, authenticated session)
     v
 Holst web app / gapi / Yjs sync
 ```
 
-MCP-сервер работает через сессию реального пользователя: токен, права и workspace'ы ровно такие же, как в открытом веб-интерфейсе.
+The MCP server operates through the real user's session: the token, permissions, and workspaces are exactly the same as in the open web UI.
 
-### Чтение доски
+### Reading a board
 
-1. MCP запускает Chromium с `launchPersistentContext`.
-2. Открывает `${HOLST_BASE_URL}/board/{boardId}`.
-3. Ждёт `window.ds.yPersistence.yDoc.share`.
-4. Выполняет в контексте страницы:
+1. The MCP server launches Chromium with `launchPersistentContext`.
+2. Opens `${HOLST_BASE_URL}/board/{boardId}`.
+3. Waits for `window.ds.yPersistence.yDoc.share`.
+4. Executes in the page context:
    ```js
    window.ds.yPersistence.yDoc.toJSON()
    ```
 
-### Запись на доску
+### Writing to a board
 
-Holst использует Yjs CRDT (`window.Yjs` экспортирован глобально). Модель данных:
+Holst uses the Yjs CRDT (`window.Yjs` is exported globally). The data model:
 
-- `yDoc.getMap('objects')` — Y.Map, ключ = UUID объекта, значение = Y.Map с полями `type`, `position`, `documentId`, `width`, `height` и т.п.
-- `yDoc.getMap('documents')` — Y.Map, ключ = documentId, значение = Y.Text.
+- `yDoc.getMap('objects')` — a Y.Map, key = object UUID, value = a Y.Map with fields `type`, `position`, `documentId`, `width`, `height`, etc.
+- `yDoc.getMap('documents')` — a Y.Map, key = documentId, value = a Y.Text.
 
-Чтобы добавить стикер:
+To add a sticker:
 
 ```js
 const yObjects = yDoc.getMap('objects');
@@ -163,7 +165,7 @@ stickerMap.set('documentId', newDocId);
 stickerMap.set('position', { x, y });
 
 const yText = new Yjs.Text();
-yText.insert(0, 'текст стикера');
+yText.insert(0, 'sticker text');
 
 yDoc.transact(() => {
   yDocs.set(newDocId, yText);
@@ -171,47 +173,47 @@ yDoc.transact(() => {
 });
 ```
 
-Yjs автоматически синкает изменения через WebSocket-провайдер Holst и мерджит concurrent-редактирование.
+Yjs automatically syncs changes via the Holst WebSocket provider and merges concurrent edits.
 
-#### Sync-семантика (Option B)
+#### Sync semantics (Option B)
 
-Write-тулзы не ждут подтверждения синхронизации — это даёт ~8× ускорение на bulk-записях
-(27 объектов → ~4s вместо 30–40s). Внутри `src/holst.js` синхронизация разрезана на две функции:
+Write tools do not wait for sync confirmation — this gives ~8× speedup on bulk writes
+(27 objects → ~4s instead of 30–40s). Inside `src/holst.js`, synchronization is split into two functions:
 
-- `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается только write-тулзами
-  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
+- `flushNow(session)` — flush throttled updates + `forceSync()`, without polling. Called only by the write tools
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`. The remaining write tools
   (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object`)
-  не вызывают `flushNow` — для них flush выполняется только при явном вызове `holst_flush_board`.
-- `awaitSynced(session)` — poll `hasUnsyncedChanges$` пока не `false` (или 5s timeout).
-- `flushBoard(boardId)` — экспортируемая обёртка: `getBoardSession` → `flushNow` → `awaitSynced` → release.
-  Это то, что вызывает MCP-тулза `holst_flush_board`.
-- `waitForYjsSync(session)` — back-compat обёртка (`flushNow` + `awaitSynced`), оставлена для внутренних
-  вызывающих, которым нужно старое поведение "записал и дождался".
+  do not call `flushNow` — for them, a flush is only performed by an explicit call to `holst_flush_board`.
+- `awaitSynced(session)` — poll `hasUnsyncedChanges$` until it's `false` (or a 5s timeout).
+- `flushBoard(boardId)` — exported wrapper: `getBoardSession` → `flushNow` → `awaitSynced` → release.
+  This is what the MCP tool `holst_flush_board` calls.
+- `waitForYjsSync(session)` — back-compat wrapper (`flushNow` + `awaitSynced`), kept for internal
+  callers that need the legacy "write and wait" behavior.
 
-**Контракт для MCP-клиента:** после серии write-вызовов вызови `holst_flush_board` один раз перед
-чтением (`holst_get_board_content` и т.п.) или завершением работы. Без этого чтение может вернуть
-нелокальные данные (локальный Yjs уже имеет изменения, но сервер ещё не подтвердил sync).
-`holst_flush_board` безопасно вызывать, даже если нет pending-изменений — вернётся быстро с
+**Contract for the MCP client:** after a series of write calls, call `holst_flush_board` once before
+reading (`holst_get_board_content`, etc.) or finishing work. Without this, a read may return
+non-local data (the local Yjs already has the changes, but the server hasn't confirmed the sync yet).
+`holst_flush_board` is safe to call even with no pending changes — it returns quickly with
 `{ ok: true, synced: true, boardId }`.
 
-### Авторизация
+### Authorization
 
-Holst использует Bearer-токен в `Authorization` header. Токен лежит в `localStorage['social-auth-store'].token`. MCP не хранит пароль и не принимает токен через env: он выполняет запросы `/gapi/*` внутри страницы, где localStorage уже доступен.
+Holst uses a Bearer token in the `Authorization` header. The token lives in `localStorage['social-auth-store'].token`. The MCP server does not store passwords and does not accept the token via env: it makes `/gapi/*` requests inside the page, where localStorage is already available.
 
-## Тулзы — детали
+## Tools — details
 
 ### `holst_get_board_content`
 ```json
 { "boardId": "12345678-1234-1234-1234-123456789abc" }
 ```
 
-Возвращает:
+Returns:
 
 ```json
 {
-  "meta": { "id": "...", "name": "Пример доски", "workspace_id": "..." },
+  "meta": { "id": "...", "name": "Example board", "workspace_id": "..." },
   "content": {
-    "documents": { "aaaaaaaa-...": "ЦЕННОСТИ" },
+    "documents": { "aaaaaaaa-...": "VALUES" },
     "objects": { "bbbbbbbb-...": { "type": "shape", "position": {} } }
   }
 }
@@ -221,7 +223,7 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 ```json
 {
   "boardId": "...",
-  "text": "новый стикер",
+  "text": "new sticker",
   "x": 100,
   "y": 200,
   "width": 192,
@@ -229,12 +231,12 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 }
 ```
 
-Возвращает `{ ok: true, id, documentId }`.
+Returns `{ ok: true, id, documentId }`.
 
 ### `holst_add_objects`
-Массовое создание объектов за один round-trip. ~10-20x быстрее, чем N отдельных
-`add_*`-вызовов: один `evaluate` создаёт все объекты, один проход `setDocumentText`
-расставляет тексты, один `flushNow` отправляет мутации.
+Bulk creation of objects in a single round-trip. ~10-20x faster than N separate
+`add_*` calls: one `evaluate` creates all objects, one pass of `setDocumentText`
+places the texts, one `flushNow` sends the mutations.
 
 ```json
 {
@@ -247,21 +249,21 @@ Holst использует Bearer-токен в `Authorization` header. Токе
       "text": "📋 BACKLOG",
       "extraFields": { "shapeType": "round-rect", "fillColor": { "color": "gray6" },
                        "strokeColor": { "color": "gray12" }, "strokeWidth": 2, "fixedSize": true } },
-    { "type": "sticker", "x": 10500, "y": 9200, "text": "задача 1" }
+    { "type": "sticker", "x": 10500, "y": 9200, "text": "task 1" }
   ]
 }
 ```
 
-Каждый элемент `items`:
-- `type` (обяз.) — `sticker` | `shape` | `simple-text` | `arrow` | `frame` | `stamp`
-- `x`, `y` (обяз.) — абсолютные координаты на холсте
-- `width`, `height` (опц., по умолч. 192) — размер
-- `text` (опц.) — текст для text-bearing объектов (sticker/shape/simple-text)
-- `extraFields` (опц.) — тип-специфичные поля: `shapeType`, `fillColor`, `strokeColor`,
-  `strokeWidth`, `fixedSize` для shape; `labelText`, `fillColor` для frame; `arrowType`,
-  `start`, `end` для arrow и т.п.
+Each `items` element:
+- `type` (required) — `sticker` | `shape` | `simple-text` | `arrow` | `frame` | `stamp`
+- `x`, `y` (required) — absolute coordinates on the canvas
+- `width`, `height` (optional, default 192) — size
+- `text` (optional) — text for text-bearing objects (sticker/shape/simple-text)
+- `extraFields` (optional) — type-specific fields: `shapeType`, `fillColor`, `strokeColor`,
+  `strokeWidth`, `fixedSize` for shape; `labelText`, `fillColor` for frame; `arrowType`,
+  `start`, `end` for arrow, etc.
 
-Возвращает:
+Returns:
 
 ```json
 {
@@ -271,14 +273,14 @@ Holst использует Bearer-токен в `Authorization` header. Токе
     { "index": 0, "id": "<uuid>", "docId": null, "text": null },
     { "index": 1, "id": "<uuid>", "docId": null, "text": null },
     { "index": 2, "id": "<uuid>", "docId": "<uuid>", "text": "📋 BACKLOG" },
-    { "index": 3, "id": "<uuid>", "docId": "<uuid>", "text": "задача 1" }
+    { "index": 3, "id": "<uuid>", "docId": "<uuid>", "text": "task 1" }
   ]
 }
 ```
 
-**Стрелки со ссылками на объекты:** arrow требует `start`/`end` с `objectId`. Создай
-endpoints первым вызовом `add_objects`, возьми `id` из ответа, затем вызови
-`add_objects` второй раз для стрелок:
+**Arrows referencing objects:** an arrow requires `start`/`end` with an `objectId`. Create the
+endpoints with a first `add_objects` call, take the `id` from the response, then call
+`add_objects` a second time for the arrows:
 
 ```json
 {
@@ -288,64 +290,64 @@ endpoints первым вызовом `add_objects`, возьми `id` из от
       "extraFields": {
         "arrowType": "straight",
         "strokeColor": { "color": "gray10" },
-        "start": { "objectId": "<id из первого вызова>" },
-        "end":   { "objectId": "<id из первого вызова>" }
+        "start": { "objectId": "<id from the first call>" },
+        "end":   { "objectId": "<id from the first call>" }
       }
     }
   ]
 }
 ```
 
-**Sync-семантика:** мутации отправляются через `flushNow`, но НЕ ждут подтверждения
-синхронизации. После серии `add_objects`-вызовов вызови `holst_flush_board` один раз
-перед чтением доски. Для очень больших батчей (сотни объектов) разбивай на порции
-по ~50 элементов, чтобы не раздувать payload evaluate.
+**Sync semantics:** mutations are sent via `flushNow`, but do NOT wait for sync confirmation.
+After a series of `add_objects` calls, call `holst_flush_board` once before reading the board.
+For very large batches (hundreds of objects), split them into chunks of ~50 elements to avoid
+bloating the evaluate payload.
 
 ### `holst_update_text`
 ```json
-{ "boardId": "...", "objectId": "...", "text": "новый текст" }
+{ "boardId": "...", "objectId": "...", "text": "new text" }
 ```
 
-Меняет текст в существующем объекте через `singleDocumentStore.createFromString()` (создаёт новый
-Y.Text из строки и заменяет старый документ), не пересоздаёт сам объект.
+Changes the text in an existing object via `singleDocumentStore.createFromString()` (creates a new
+Y.Text from a string and replaces the old document); it does not recreate the object itself.
 
 ### `holst_flush_board`
 ```json
 { "boardId": "..." }
 ```
 
-Дожидается синхронизации всех pending-записей с сервером. Возвращает:
+Waits for all pending writes to sync with the server. Returns:
 
 ```json
 { "ok": true, "synced": true, "boardId": "..." }
 ```
 
-`synced: false` означает, что 5-секундный таймаут истёк до подтверждения синхронизации. Вызывай
-после серии write-тулз (`add_sticker`, `add_shape`, `update_text` и т.п.) перед чтением доски
-или завершением сессии. Безопасно вызывать без pending-изменений.
+`synced: false` means the 5-second timeout expired before sync was confirmed. Call it
+after a series of write tools (`add_sticker`, `add_shape`, `update_text`, etc.) before reading
+the board or ending the session. Safe to call with no pending changes.
 
-## Подводные камни
+## Caveats
 
-- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` возвращаются после `flushNow` (мутации отправлены, без подтверждения). `add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object` не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
-- **Схема Holst может измениться.** Если изменятся share-ключи (`documents`, `objects`), Yjs-типы или window-глобалы (`window.ds`, `window.Yjs`), нужно править `src/holst.js`.
-- **Bearer-токен ротируется при логауте.** Если пользователь разлогинился, MCP откроет Chromium и попросит снова войти.
-- **Один профиль Chromium нельзя открыть параллельно.** MCP сериализует доступ к `HOLST_BROWSER_USER_DATA_DIR`, чтобы не ловить `SingletonLock`.
-- **Concurrent-редактирование не блокируется.** Yjs мерджит изменения, но если объект только что удалён человеком и MCP пытается его обновить, будет ошибка `object not found`.
+- **Write tools do not wait for sync (with Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` return after `flushNow` (mutations sent, no confirmation). `add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object` don't even call `flushNow` — throttled updates will only be sent on an explicit `holst_flush_board`. After a series of write calls, call `holst_flush_board` once before reading or finishing. A read immediately after a write without a flush may return stale data (if a `reloadFromServer` occurred).
+- **The Holst schema may change.** If the share keys (`documents`, `objects`), Yjs types, or window globals (`window.ds`, `window.Yjs`) change, `src/holst.js` needs to be updated.
+- **The Bearer token is rotated on logout.** If the user logs out, the MCP server will open Chromium and prompt them to log in again.
+- **A single Chromium profile cannot be opened in parallel.** The MCP server serializes access to `HOLST_BROWSER_USER_DATA_DIR` to avoid `SingletonLock`.
+- **Concurrent editing is not locked.** Yjs merges changes, but if an object was just deleted by a human and the MCP server tries to update it, an `object not found` error will occur.
 
 ## Troubleshooting
 
-| Симптом | Причина | Что делать |
+| Symptom | Cause | What to do |
 |---|---|---|
-| `Playwright is not installed` | Не установлены npm-зависимости | `npm install` |
-| `Chromium is not installed for Playwright` | Не скачан браузер Playwright | `npx playwright install chromium` |
-| `no token in localStorage` | Пользователь не залогинен | Войти в открывшемся Chromium и повторить тулзу |
-| `Holst API 401` | Сессия протухла или пользователь разлогинен | Открыть профиль и войти заново |
-| `did not expose window.ds.yPersistence.yDoc.share` | Доска не загрузилась, нет доступа или неверный URL | Проверить `HOLST_BASE_URL`, доступ к доске и повторить |
-| `JS exception: TypeError: e.toJSON is not a function` | Записали plain object вместо Y.Map | Проверить совместимость схемы в `src/holst.js` |
+| `Playwright is not installed` | npm dependencies are not installed | `npm install` |
+| `Chromium is not installed for Playwright` | The Playwright browser hasn't been downloaded | `npx playwright install chromium` |
+| `no token in localStorage` | The user is not logged in | Log in in the opened Chromium and retry the tool |
+| `Holst API 401` | The session has expired or the user logged out | Open the profile and log in again |
+| `did not expose window.ds.yPersistence.yDoc.share` | The board didn't load, no access, or wrong URL | Check `HOLST_BASE_URL`, access to the board, and retry |
+| `JS exception: TypeError: e.toJSON is not a function` | A plain object was written instead of a Y.Map | Check schema compatibility in `src/holst.js` |
 
-## Разработка
+## Development
 
-Smoke-тест локально:
+Smoke test locally:
 
 ```bash
 cd ~/Developer/holst-mcp
@@ -353,18 +355,18 @@ HOLST_BROWSER_USER_DATA_DIR=/Users/user/.holst-mcp/chromium-profile \
 node -e "import('./src/holst.js').then(m => m.whoAmI()).then(console.log)"
 ```
 
-Структура:
+Structure:
 
 ```text
 src/
-├── config.js       # env-конфиг Holst URL и Chromium profile
-├── cdp.js          # Playwright browser adapter с прежней import boundary
-├── server.js       # MCP-сервер (stdio)
-└── holst.js        # Holst-специфика (yDoc, gapi, тулзы)
+├── config.js       # env config for Holst URL and Chromium profile
+├── cdp.js          # Playwright browser adapter with the legacy import boundary
+├── server.js       # MCP server (stdio)
+└── holst.js        # Holst-specific code (yDoc, gapi, tools)
 bin/
-└── open-holst-browser.sh  # Открывает persistent Chromium profile
+└── open-holst-browser.sh  # Opens the persistent Chromium profile
 ```
 
-## Лицензия
+## License
 
 MIT.
