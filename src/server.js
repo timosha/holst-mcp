@@ -2,6 +2,8 @@
 // Holst MCP server: read & write to Holst.so boards via a persistent Chromium profile.
 // On first use, Chromium opens visibly so the user can log in; the profile keeps the session.
 
+import { createRequire } from 'node:module';
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -30,8 +32,11 @@ import {
   flushBoard,
 } from './holst.js';
 
+const require = createRequire(import.meta.url);
+const pkg = require('../package.json');
+
 const server = new Server(
-  { name: 'holst-mcp', version: '0.2.0' },
+  { name: pkg.name, version: pkg.version },
   { capabilities: { tools: {} } }
 );
 

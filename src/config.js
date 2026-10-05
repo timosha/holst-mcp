@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 export const DEFAULT_HOLST_BASE_URL = 'https://app.holst.so';
 export const DEFAULT_BROWSER_TIMEOUT_MS = 180_000;
+export const DEFAULT_BROWSER_LOGIN_WAIT_MS = 150_000;
 export const DEFAULT_BROWSER_USER_DATA_DIR = join(tmpdir(), 'holst-mcp-browser-profile');
 
 function trimTrailingSlash(value) {
@@ -33,12 +34,18 @@ function readBaseUrl() {
 }
 
 export function getHolstConfig() {
+  const headlessEnv = (process.env.HOLST_BROWSER_HEADLESS || '').toLowerCase();
   return {
     baseUrl: readBaseUrl(),
     browserUserDataDir: process.env.HOLST_BROWSER_USER_DATA_DIR || DEFAULT_BROWSER_USER_DATA_DIR,
     browserTimeoutMs: readPositiveIntEnv('HOLST_BROWSER_TIMEOUT_MS', DEFAULT_BROWSER_TIMEOUT_MS),
+    browserLoginWaitMs: readPositiveIntEnv('HOLST_BROWSER_LOGIN_WAIT_MS', DEFAULT_BROWSER_LOGIN_WAIT_MS),
     browserExecutablePath: process.env.HOLST_BROWSER_EXECUTABLE_PATH || undefined,
-    browserHeadless: process.env.HOLST_BROWSER_HEADLESS === 'true' || process.env.HOLST_BROWSER_HEADLESS === '1',
+    // Headless is the resting mode: a visible window is opened only for the
+    // interactive login dance (see cdp.js). Set HOLST_BROWSER_HEADLESS=false
+    // (or 0, case-insensitive) to keep the browser visible for the whole
+    // session (debugging).
+    browserHeadless: headlessEnv !== 'false' && headlessEnv !== '0',
   };
 }
 

@@ -1,8 +1,11 @@
 // Unit tests for pure logic — no browser, no Holst, no network.
 // Run: node --test test/unit.test.js
 
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir, hostname } from 'node:os';
+import { join } from 'node:path';
 import {
   createBoardCache,
   stripTags,
@@ -12,6 +15,8 @@ import {
   searchInBoardContent,
 } from '../src/logic.js';
 import { buildObjectFields } from '../src/holst.js';
+import { clearStaleSingletonLocks } from '../src/cdp.js';
+import { getHolstConfig } from '../src/config.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -1077,5 +1082,139 @@ describe('createBoardCache', () => {
     assert.equal(result.meta.name, 'New');
     assert.ok(result.content.objects.o2);
     assert.ok(!result.content.objects.o1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// clearStaleSingletonLocks
+// ---------------------------------------------------------------------------
+
+describe('clearStaleSingletonLocks', () => {
+  const DEAD_PID = 999_999_999; // beyond every known pid_max → ESRCH
+  let dir;
+
+  // lstat, not exists: existsSync follows symlinks and reports false for
+  // dangling test symlinks whose target path does not really exist.
+  const lockExists = (name) => lstatSync(join(dir, name), { throwIfNoEntry: false }) !== undefined;
+
+  afterEach(() => {
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+      dir = null;
+    }
+  });
+
+  const makeDir = () => {
+    dir = mkdtempSync(join(tmpdir(), 'holst-lock-test-'));
+    return dir;
+  };
+
+  it('removes all three singleton files when the lock PID is dead (local hostname)', () => {
+    const d = makeDir();
+    symlinkSync(`${hostname()}-${DEAD_PID}`, join(d, 'SingletonLock'));
+    writeFileSync(join(d, 'SingletonCookie'), 'junk');
+    writeFileSync(join(d, 'SingletonSocket'), 'junk');
+
+    clearStaleSingletonLocks(d);
+
+    assert.equal(lockExists('SingletonLock'), false);
+    assert.equal(lockExists('SingletonCookie'), false);
+    assert.equal(lockExists('SingletonSocket'), false);
+  });
+
+  it('keeps the lock when the owner PID is alive', () => {
+    const d = makeDir();
+    symlinkSync(`${hostname()}-${process.pid}`, join(d, 'SingletonLock'));
+    writeFileSync(join(d, 'SingletonCookie'), 'junk');
+
+    clearStaleSingletonLocks(d);
+
+    assert.equal(lockExists('SingletonLock'), true);
+    assert.equal(lockExists('SingletonCookie'), true);
+  });
+
+  it('keeps the lock when the hostname does not match this machine (remote lock)', () => {
+    const d = makeDir();
+    symlinkSync(`some-other-host-${DEAD_PID}`, join(d, 'SingletonLock'));
+    writeFileSync(join(d, 'SingletonCookie'), 'junk');
+
+    clearStaleSingletonLocks(d);
+
+    assert.equal(lockExists('SingletonLock'), true);
+    assert.equal(lockExists('SingletonCookie'), true);
+  });
+
+  it('handles the regular-file fallback with a dead PID', () => {
+    const d = makeDir();
+    writeFileSync(join(d, 'SingletonLock'), `${hostname()}-${DEAD_PID}\n`);
+
+    clearStaleSingletonLocks(d);
+
+    assert.equal(lockExists('SingletonLock'), false);
+  });
+
+  it('leaves everything alone when the lock content has no PID', () => {
+    const d = makeDir();
+    symlinkSync('garbage', join(d, 'SingletonLock'));
+    writeFileSync(join(d, 'SingletonCookie'), 'junk');
+
+    clearStaleSingletonLocks(d);
+
+    assert.equal(lockExists('SingletonLock'), true);
+    assert.equal(lockExists('SingletonCookie'), true);
+  });
+
+  it('is a no-op when no lock exists', () => {
+    const d = makeDir();
+    assert.doesNotThrow(() => clearStaleSingletonLocks(d));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getHolstConfig: browserHeadless env parsing
+// ---------------------------------------------------------------------------
+
+describe('browserHeadless env parsing', () => {
+  const ORIGINAL = process.env.HOLST_BROWSER_HEADLESS;
+
+  afterEach(() => {
+    if (ORIGINAL === undefined) {
+      delete process.env.HOLST_BROWSER_HEADLESS;
+    } else {
+      process.env.HOLST_BROWSER_HEADLESS = ORIGINAL;
+    }
+  });
+
+  const headlessWith = (value) => {
+    if (value === undefined) {
+      delete process.env.HOLST_BROWSER_HEADLESS;
+    } else {
+      process.env.HOLST_BROWSER_HEADLESS = value;
+    }
+    return getHolstConfig().browserHeadless;
+  };
+
+  it('defaults to true when unset (headless is the resting mode)', () => {
+    assert.equal(headlessWith(undefined), true);
+  });
+
+  it('stays true for "true" and "1"', () => {
+    assert.equal(headlessWith('true'), true);
+    assert.equal(headlessWith('1'), true);
+  });
+
+  it('is false for "false" and "0"', () => {
+    assert.equal(headlessWith('false'), false);
+    assert.equal(headlessWith('0'), false);
+  });
+
+  it('is case-insensitive for the opt-out ("FALSE", "False")', () => {
+    assert.equal(headlessWith('FALSE'), false);
+    assert.equal(headlessWith('False'), false);
+  });
+
+  it('treats any other value as headless', () => {
+    assert.equal(headlessWith('no'), true);
+    assert.equal(headlessWith('off'), true);
   });
 });

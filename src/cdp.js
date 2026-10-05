@@ -3,11 +3,15 @@
 // repeated tool calls reuse the same browser + page instead of launching a
 // fresh instance every time.
 
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, readlinkSync, unlinkSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
 import { getHolstConfig, buildHolstUrl } from './config.js';
 
 const DEFAULT_VIEWPORT = { width: 1400, height: 900 };
 const IDLE_TIMEOUT_MS = 300_000; // 5 minutes
+const AUTH_PROBE_TIMEOUT_MS = 10_000;
+const PROBE_INTERVAL_MS = 1_000;
 
 // ---------------------------------------------------------------------------
 // Profile lock (in-process mutex via promise chain) — used to serialise
@@ -48,7 +52,40 @@ function explainPlaywrightLaunchError(error) {
   return text;
 }
 
-async function createContext(config) {
+// Chromium leaves SingletonLock/Cookie/Socket in the profile dir. If the PID
+// recorded in the lock is dead (crash / killed session), a fresh launch can
+// hang on the stale lock. Remove the files when the owner is gone.
+export function clearStaleSingletonLocks(userDataDir) {
+  const lockPath = join(userDataDir, 'SingletonLock');
+  let raw;
+  try {
+    raw = readlinkSync(lockPath); // macOS/Linux: symlink -> "hostname-pid"
+  } catch (e) {
+    if (e.code === 'ENOENT') return;
+    try {
+      raw = readFileSync(lockPath, 'utf8'); // rare: regular file fallback
+    } catch {
+      return;
+    }
+  }
+  const [lockHost, pidPart] = String(raw).trim().split(/-(?=\d+$)/);
+  const pid = Number(pidPart);
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (lockHost && lockHost !== hostname()) return;
+  try {
+    process.kill(pid, 0); // liveness probe
+    return; // owner alive — leave the lock alone
+  } catch (e) {
+    if (e.code !== 'ESRCH') return; // EPERM etc. — assume alive
+  }
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    try {
+      unlinkSync(join(userDataDir, name));
+    } catch {}
+  }
+}
+
+async function createContext(config, { headless } = {}) {
   let playwright;
   try {
     playwright = await import('playwright');
@@ -58,7 +95,7 @@ async function createContext(config) {
 
   try {
     return await playwright.chromium.launchPersistentContext(config.browserUserDataDir, {
-      headless: config.browserHeadless ?? false,
+      headless: headless ?? config.browserHeadless ?? false,
       executablePath: config.browserExecutablePath,
       viewport: DEFAULT_VIEWPORT,
       ignoreDefaultArgs: ['--enable-automation'],
@@ -86,10 +123,12 @@ async function openFreshPage(context, url, timeoutMs) {
   return page;
 }
 
-async function waitForAuthToken(page, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const token = await page.evaluate(`(() => {
+// Reads the Holst auth token from localStorage. Returns null (instead of
+// throwing) when the page is navigating — login redirects destroy the JS
+// execution context, which is normal during an interactive login.
+async function readAuthToken(page) {
+  try {
+    return await page.evaluate(`(() => {
       try {
         const auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
         return auth.token || null;
@@ -97,13 +136,39 @@ async function waitForAuthToken(page, timeoutMs) {
         return null;
       }
     })()`);
+  } catch {
+    return null;
+  }
+}
+
+// Short probe: does the profile already hold a Holst session?
+async function probeAuthToken(page, { timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const token = await readAuthToken(page);
     if (token) return token;
-    await sleep(1000);
+    await sleep(PROBE_INTERVAL_MS);
+  }
+  return null;
+}
+
+// Long wait for an interactive login. `isCancelled` (optional) is polled each
+// iteration; its truthy return value aborts the wait with a clear message.
+async function waitForAuthToken(page, timeoutMs, isCancelled) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const cancelled = isCancelled?.();
+    if (cancelled) {
+      throw new Error(`Holst login aborted: ${cancelled}`);
+    }
+    const token = await readAuthToken(page);
+    if (token) return token;
+    await sleep(PROBE_INTERVAL_MS);
   }
 
   throw new Error(
-    "Holst is not authenticated: no token in localStorage['social-auth-store'].token. " +
-      'A Chromium window was opened; log in there and retry the MCP tool.'
+    `Holst is not authenticated: login window timed out after ${Math.round(timeoutMs / 1000)}s. ` +
+      'Log in and retry the MCP tool — the window will reopen automatically.'
   );
 }
 
@@ -239,19 +304,9 @@ export class BrowserManager {
 
       if (!this._context) {
         // Fresh launch (either first call or after board-switch destroy).
-        mkdirSync(config.browserUserDataDir, { recursive: true });
-        this._context = await createContext(config);
-        this._registerContextCleanup();
-
-        const url = buildHolstUrl(path);
-        this._page = await openFreshPage(this._context, url, config.browserTimeoutMs);
-        this._currentUrl = url;
-
-        // Auth wait only on first ever launch.
-        if (!this._authVerified) {
-          await waitForAuthToken(this._page, config.browserTimeoutMs);
-          this._authVerified = true;
-        }
+        // Includes the login-on-demand dance: headless by default, a visible
+        // window is opened only when the profile has no Holst session.
+        await this._launchAuthenticated(config, path);
       }
 
       // Board readiness is always checked (even on reuse) when requested.
@@ -289,6 +344,91 @@ export class BrowserManager {
       // SPA may keep long-lived connections.
     }
     this._currentUrl = url;
+  }
+
+  // -- internal: launch + auth ---------------------------------------------
+
+  /**
+   * Fresh launch with login-on-demand UX:
+   *   1. Launch headless and probe for an existing session token.
+   *   2. If the profile is authenticated — done, no window is ever shown.
+   *   3. Otherwise open a visible login window, wait for the user to log in,
+   *      close the window, and resume headless. The original call simply
+   *      completes once the dance is done.
+   */
+  async _launchAuthenticated(config, path) {
+    try {
+      mkdirSync(config.browserUserDataDir, { recursive: true });
+      clearStaleSingletonLocks(config.browserUserDataDir);
+
+      const url = buildHolstUrl(path);
+
+      // Pass 1: headless launch, quick probe for an existing session.
+      this._context = await createContext(config);
+      this._registerContextCleanup();
+      this._page = await openFreshPage(this._context, url, config.browserTimeoutMs);
+      this._currentUrl = url;
+
+      if (this._authVerified || (await probeAuthToken(this._page))) {
+        this._authVerified = true;
+        return;
+      }
+
+      // === Login dance: visible window, bounded wait, auto-close. ===
+      console.error('[holst-mcp] no Holst session found — opening a login window; please log in');
+      await this._destroyContext();
+      clearStaleSingletonLocks(config.browserUserDataDir);
+
+      try {
+        const loginContext = await createContext(config, { headless: false });
+        this._context = loginContext;
+        this._registerContextCleanup();
+
+        let closeReason = null;
+        const onClose = () => {
+          closeReason = 'the login window was closed manually';
+        };
+        loginContext.once('close', onClose);
+
+        try {
+          this._page = await openFreshPage(loginContext, url, config.browserTimeoutMs);
+          this._currentUrl = url;
+          await waitForAuthToken(this._page, config.browserLoginWaitMs, () => closeReason);
+        } catch (error) {
+          // A manual close during page load surfaces as a raw Playwright
+          // error before the poll loop ever runs — translate it.
+          if (closeReason) {
+            throw new Error(`Holst login aborted: ${closeReason}`);
+          }
+          throw error;
+        } finally {
+          loginContext.off('close', onClose);
+          await this._destroyContext(); // the login window ALWAYS closes here
+        }
+      } finally {
+        clearStaleSingletonLocks(config.browserUserDataDir);
+      }
+
+      // Pass 2: back to headless with the fresh session.
+      this._context = await createContext(config);
+      this._registerContextCleanup();
+      this._page = await openFreshPage(this._context, url, config.browserTimeoutMs);
+      this._currentUrl = url;
+
+      if (!(await probeAuthToken(this._page))) {
+        throw new Error(
+          'Holst authentication succeeded in the login window but the token is missing after relaunch.'
+        );
+      }
+
+      console.error('[holst-mcp] authenticated — login window closed, resuming headless');
+      this._authVerified = true;
+    } catch (error) {
+      // Never leave a live browser behind with no idle timer when the
+      // launch dance fails; the next getSession() relaunches from scratch.
+      await this._destroyContext();
+      throw error;
+    }
   }
 
   // -- internal: lifecycle / idle ------------------------------------------
