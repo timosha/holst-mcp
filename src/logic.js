@@ -173,6 +173,207 @@ export function buildBoardSummary(meta, content, boardId) {
 // Board search: text search across all objects with documents
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Arrow anchors: border anchoring between shapes
+// ---------------------------------------------------------------------------
+
+export const SIDE = { TOP: 1, RIGHT: 2, BOTTOM: 3, LEFT: 4 };
+
+const EPS = 1e-9;
+
+/**
+ * Midpoint of one side of a rect, in Holst arrow-endpoint shape:
+ * relativePoint (0..1 within bounds), absolute point, and the control code
+ * the renderer uses for routing (top=1, right=2, bottom=3, left=4).
+ * Degenerate axes (zero width/height) keep the anchor at 0.5 on that axis.
+ */
+function sideMid(rect, side) {
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  switch (side) {
+    case SIDE.RIGHT:
+      return {
+        relativePoint: { x: rect.width > EPS ? 1 : 0.5, y: 0.5 },
+        point: { x: rect.x + rect.width, y: cy },
+        control: SIDE.RIGHT,
+      };
+    case SIDE.LEFT:
+      return {
+        relativePoint: { x: rect.width > EPS ? 0 : 0.5, y: 0.5 },
+        point: { x: rect.x, y: cy },
+        control: SIDE.LEFT,
+      };
+    case SIDE.BOTTOM:
+      return {
+        relativePoint: { x: 0.5, y: rect.height > EPS ? 1 : 0.5 },
+        point: { x: cx, y: rect.y + rect.height },
+        control: SIDE.BOTTOM,
+      };
+    case SIDE.TOP:
+    default:
+      return {
+        relativePoint: { x: 0.5, y: rect.height > EPS ? 0 : 0.5 },
+        point: { x: cx, y: rect.y },
+        control: SIDE.TOP,
+      };
+  }
+}
+
+function rectCenter(rect) {
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}
+
+function isFiniteRect(rect) {
+  return (
+    rect != null &&
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height)
+  );
+}
+
+/**
+ * Border anchor of `rect` on the side facing `target` — replicates where the
+ * Holst UI drops a manually drawn arrow endpoint (side midpoint, not the ray
+ * intersection). Returns null when the rect is not usable or the target sits
+ * exactly at the rect center (no side to pick).
+ *
+ * @param {{x,y,width,height}} rect
+ * @param {{x,y}} target
+ * @returns {{relativePoint:{x,y}, point:{x,y}, control:number}|null}
+ */
+export function computeBorderAnchor(rect, target) {
+  if (!isFiniteRect(rect) || !target) return null;
+  const c = rectCenter(rect);
+  const dx = target.x - c.x;
+  const dy = target.y - c.y;
+  if (Math.abs(dx) < EPS && Math.abs(dy) < EPS) return null;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return sideMid(rect, dx > 0 ? SIDE.RIGHT : SIDE.LEFT);
+  }
+  return sideMid(rect, dy > 0 ? SIDE.BOTTOM : SIDE.TOP);
+}
+
+/**
+ * Absolute point + side control for a relativePoint within a rect.
+ * relativePoint is clamped to 0..1 (non-finite components default to 0.5).
+ * control is the nearest side (ties resolved right → left → bottom → top);
+ * null for the exact center.
+ *
+ * @param {{x,y,width,height}} rect
+ * @param {{x,y}} rel
+ * @returns {{relativePoint:{x,y}, point:{x,y}, control:number|null}}
+ */
+export function deriveAnchorFromRelative(rect, rel) {
+  const rx = Number.isFinite(rel?.x) ? Math.min(1, Math.max(0, rel.x)) : 0.5;
+  const ry = Number.isFinite(rel?.y) ? Math.min(1, Math.max(0, rel.y)) : 0.5;
+  let control = null;
+  if (rx !== 0.5 || ry !== 0.5) {
+    const candidates = [
+      { control: SIDE.RIGHT, d: 1 - rx },
+      { control: SIDE.LEFT, d: rx },
+      { control: SIDE.BOTTOM, d: 1 - ry },
+      { control: SIDE.TOP, d: ry },
+    ];
+    let best = candidates[0];
+    for (const c of candidates) {
+      if (c.d < best.d) best = c;
+    }
+    control = best.control;
+  }
+  return {
+    relativePoint: { x: rx, y: ry },
+    point: { x: rect.x + rx * rect.width, y: rect.y + ry * rect.height },
+    control,
+  };
+}
+
+/**
+ * Resolve both endpoints of an arrow into the full Holst shape
+ * ({ objectId?, point, relativePoint, control }) plus human-readable warnings.
+ *
+ * Endpoint forms:
+ *   { objectId }                       → auto anchor on the object border
+ *   { objectId, relativePoint:{x,y} }  → explicit relative anchor
+ *   { x, y }                           → free point (unchanged passthrough)
+ *
+ * rectMap: Map<id, {x,y,width,height}|null> — geometry of referenced objects.
+ * Attached endpoints whose id is missing/null in rectMap fall back to the
+ * center anchor with a warning (never throws).
+ *
+ * @param {object} startRaw
+ * @param {object} endRaw
+ * @param {Map} rectMap
+ * @returns {{start: object, end: object, warnings: string[]}}
+ */
+export function resolveArrow(startRaw, endRaw, rectMap) {
+  const warnings = [];
+  const rectOf = (id) => (rectMap instanceof Map ? rectMap.get(id) ?? null : null);
+
+  const classify = (ep, label) => {
+    if (ep && typeof ep === 'object' && ep.objectId != null) {
+      return { attached: true, id: ep.objectId, rect: rectOf(ep.objectId), rel: ep.relativePoint ?? null };
+    }
+    if (ep && Number.isFinite(ep.x) && Number.isFinite(ep.y)) {
+      return { attached: false, p: { x: ep.x, y: ep.y } };
+    }
+    throw new Error(
+      `${label} endpoint must have either { objectId, relativePoint } or finite { x, y }; got ${JSON.stringify(ep)}`
+    );
+  };
+
+  const startCls = classify(startRaw, 'start');
+  const endCls = classify(endRaw, 'end');
+
+  const peerPosOf = (self, peer) => {
+    if (!peer.attached) return peer.p;
+    return peer.rect ? rectCenter(peer.rect) : null;
+  };
+
+  const resolveEndpoint = (cls, peer, label) => {
+    if (!cls.attached) {
+      return { point: cls.p, relativePoint: { x: 0, y: 0 }, control: null };
+    }
+    const id = cls.id;
+    if (!cls.rect) {
+      warnings.push(
+        `${label}: objectId "${id}" has no geometry on the board; anchor defaulted to center`
+      );
+      return { objectId: id, point: { x: 0, y: 0 }, relativePoint: { x: 0.5, y: 0.5 }, control: null };
+    }
+    if (cls.rel != null && typeof cls.rel === 'object') {
+      if (Number.isFinite(cls.rel.x) && Number.isFinite(cls.rel.y)) {
+        const anchor = deriveAnchorFromRelative(cls.rect, cls.rel);
+        if (anchor.relativePoint.x !== cls.rel.x || anchor.relativePoint.y !== cls.rel.y) {
+          warnings.push(
+            `${label}: relativePoint ${JSON.stringify(cls.rel)} clamped to [0..1]`
+          );
+        }
+        return { objectId: id, ...anchor };
+      }
+      warnings.push(
+        `${label}: relativePoint ${JSON.stringify(cls.rel)} is not numeric; ignored, anchor auto-computed`
+      );
+    }
+    const peerPos = peerPosOf(cls, peer);
+    const anchor = peerPos ? computeBorderAnchor(cls.rect, peerPos) : null;
+    if (anchor) {
+      return { objectId: id, ...anchor };
+    }
+    warnings.push(
+      `${label}: cannot auto-anchor "${id}" (coincident centers or missing peer); anchored at center`
+    );
+    return { objectId: id, point: rectCenter(cls.rect), relativePoint: { x: 0.5, y: 0.5 }, control: null };
+  };
+
+  return {
+    start: resolveEndpoint(startCls, endCls, 'start'),
+    end: resolveEndpoint(endCls, startCls, 'end'),
+    warnings,
+  };
+}
+
 /**
  * Search for a substring across all board objects that have document text.
  * Case-insensitive. Returns matches with id, type, position, and text snippet

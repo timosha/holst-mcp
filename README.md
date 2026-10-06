@@ -34,9 +34,9 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 
 > **Bulk creation:** to place 5+ objects, call `holst_add_objects` once
 > instead of N separate `add_*` tools — this is ~10-20x faster (one `evaluate`, one pass
-> of `setDocumentText`, one `flushNow`). For arrows referencing other objects,
-> a second call is required: first create the endpoints, then the arrows with `start`/`end.objectId`
-> in `extraFields`.
+> of `setDocumentText`, one `flushNow`). Arrows can live in the same batch: point an
+> endpoint at another item with `{ "ref": <index> }` (or at an existing object with
+> `{ "objectId": ... }`) — anchors land on the object border automatically.
 
 ### Editing
 | Tool | Description |
@@ -278,25 +278,32 @@ Returns:
 }
 ```
 
-**Arrows referencing objects:** an arrow requires `start`/`end` with an `objectId`. Create the
-endpoints with a first `add_objects` call, take the `id` from the response, then call
-`add_objects` a second time for the arrows:
+**Arrows referencing objects:** an endpoint anchors to the object border automatically —
+pass just `objectId` and the anchor lands on the midpoint of the side facing the other
+endpoint (exactly like drawing manually in the UI). Center-to-center lines don't happen:
+the center is used only when explicitly requested with `relativePoint: { "x": 0.5, "y": 0.5 }`.
+Arrow `x`/`y` are optional — `position` stays `{0,0}` and the geometry lives in the endpoints.
+
+In `add_objects` an endpoint can reference an object created in the same batch with
+`{ "ref": <index into items> }` — no second call needed:
 
 ```json
 {
   "boardId": "...",
   "items": [
-    { "type": "arrow", "x": 10100, "y": 9128,
-      "extraFields": {
-        "arrowType": "straight",
-        "strokeColor": { "color": "gray10" },
-        "start": { "objectId": "<id from the first call>" },
-        "end":   { "objectId": "<id from the first call>" }
-      }
-    }
+    { "type": "shape", "x": 0, "y": 0, "text": "A" },
+    { "type": "shape", "x": 400, "y": 0, "text": "B" },
+    { "type": "arrow", "extraFields": { "start": { "ref": 0 }, "end": { "ref": 1 } } }
   ]
 }
 ```
+
+To link to already-existing objects, use `{ "objectId": "<id from get_board_content>" }`.
+An explicit anchor: `{ "objectId": "...", "relativePoint": { "x": 1, "y": 0.5 } }` — right
+side midpoint (`{0,0}` top-left corner, `{1,1}` bottom-right; `{0.5,0.5}` explicit center).
+Endpoints can be mixed freely (attached + free `{x,y}`). A dangling `objectId` is not an
+error: the anchor falls back to the center with a warning in the response (`warnings`).
+The same applies to `holst_add_arrow`.
 
 **Sync semantics:** mutations are sent via `flushNow`, but do NOT wait for sync confirmation.
 After a series of `add_objects` calls, call `holst_flush_board` once before reading the board.

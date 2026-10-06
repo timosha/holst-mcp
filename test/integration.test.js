@@ -1102,3 +1102,201 @@ describe('holst_add_objects (Option A: bulk creation)', skip, () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// Arrow border anchoring — golden scene geometry
+// ---------------------------------------------------------------------------
+
+/**
+ * Assert a numeric value is within `tol` of `expected` (default 1e-6).
+ */
+function assertApprox(actual, expected, label, tol = 1e-6) {
+  assert.ok(
+    Math.abs(actual - expected) <= tol,
+    `${label}: expected ~${expected}, got ${actual} (diff ${Math.abs(actual - expected)})`
+  );
+}
+
+/** Assert a { point: {x, y} } endpoint matches expected coordinates approximately. */
+function assertPointApprox(actual, expected, label, tol = 1e-6) {
+  assert.ok(actual && typeof actual === 'object', `${label}: endpoint has a point`);
+  assertApprox(actual.x, expected.x, `${label}.x`, tol);
+  assertApprox(actual.y, expected.y, `${label}.y`, tol);
+}
+
+// Golden geometry: two shapes at known positions/sizes. Border anchors are
+// deterministic side midpoints derived from these numbers.
+const GOLDEN = {
+  S1: { x: -447, y: 468.03, width: 144.87, height: 143.68 },
+  S2: { x: 301, y: 484.53, width: 144.87, height: 143.68 },
+};
+
+// Ids created by the anchoring tests — deleted in the after() hook below.
+const createdIds = [];
+let S1_id = null;
+let S2_id = null;
+
+describe('arrow border anchoring (golden scene)', skip, () => {
+  before(async () => {
+    // Golden scene: two shapes in ONE addObjects call, then flush so any
+    // later session (fresh context) sees them via the server.
+    const items = [
+      { type: 'shape', ...GOLDEN.S1, extraFields: { shapeType: 'square' } },
+      { type: 'shape', ...GOLDEN.S2, extraFields: { shapeType: 'square' } },
+    ];
+    const res = await holst.addObjects(BOARD_ID, items);
+    assert.ok(res.ok, 'addObjects returns ok');
+    assert.equal(res.created.length, 2, 'two shapes created');
+    S1_id = res.created[0].id;
+    S2_id = res.created[1].id;
+    createdIds.push(S1_id, S2_id);
+
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard returns ok after creating golden shapes');
+  });
+
+  it('add_arrow binds to shape borders (golden scene)', async () => {
+    const res = await timed('add_arrow (border anchors)', () =>
+      holst.addArrow(BOARD_ID, { start: { objectId: S1_id }, end: { objectId: S2_id } })
+    )();
+
+    assert.ok(res.ok, 'addArrow returns ok');
+    assert.ok(res.id, 'returns arrow id');
+    assert.ok(Array.isArray(res.warnings), 'warnings is an array');
+    assert.deepEqual(res.warnings, [], 'no anchor fallback warnings');
+    createdIds.push(res.id);
+
+    // Persist, then verify from the server (not the local Yjs cache).
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard returns ok after addArrow');
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found in server-persisted content');
+    assert.equal(arrow.type, 'arrow');
+
+    // position {0,0}
+    assertApprox(arrow.position.x, 0, 'arrow.position.x');
+    assertApprox(arrow.position.y, 0, 'arrow.position.y');
+
+    // start: S1 right-side midpoint (S2 is to the right: |dx| > |dy|)
+    assert.equal(arrow.start.objectId, S1_id, 'start bound to S1');
+    assertApprox(arrow.start.relativePoint.x, 1, 'start.relativePoint.x');
+    assertApprox(arrow.start.relativePoint.y, 0.5, 'start.relativePoint.y');
+    assertPointApprox(arrow.start.point, { x: -302.13, y: 539.87 }, 'start.point');
+    assert.equal(arrow.start.control, 2, 'start.control is RIGHT side');
+
+    // end: S2 left-side midpoint (S1 is to the left)
+    assert.equal(arrow.end.objectId, S2_id, 'end bound to S2');
+    assertApprox(arrow.end.relativePoint.x, 0, 'end.relativePoint.x');
+    assertApprox(arrow.end.relativePoint.y, 0.5, 'end.relativePoint.y');
+    assertPointApprox(arrow.end.point, { x: 301, y: 556.37 }, 'end.point');
+    assert.equal(arrow.end.control, 4, 'end.control is LEFT side');
+  });
+
+  it('add_objects same-batch ref arrow (refs resolved + optional x/y)', async () => {
+    // Arrow item has NO x/y (position defaults {0,0}) and endpoints reference
+    // same-batch items by index via { ref }.
+    const items = [
+      { type: 'shape', x: 0, y: 900, extraFields: { shapeType: 'square' } },
+      { type: 'shape', x: 400, y: 900, extraFields: { shapeType: 'square' } },
+      { type: 'arrow', extraFields: { start: { ref: 0 }, end: { ref: 1 } } },
+    ];
+    const res = await timed('add_objects ref-arrow batch', () =>
+      holst.addObjects(BOARD_ID, items)
+    )();
+
+    assert.ok(res.ok, 'addObjects returns ok');
+    assert.equal(res.created.length, 3, 'three objects created');
+    assert.ok(res.created[2].id, 'third object (arrow) has an id');
+    if (res.warnings !== undefined) {
+      assert.ok(Array.isArray(res.warnings), 'warnings is an array');
+    }
+    for (const c of res.created) createdIds.push(c.id);
+
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard returns ok after ref-arrow batch');
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.created[2].id);
+    assert.ok(arrow, 'ref-arrow found in server-persisted content');
+    assert.equal(arrow.type, 'arrow');
+
+    // Arrow item had no x/y → position defaults to {0,0}
+    assertApprox(arrow.position.x, 0, 'arrow.position.x');
+    assertApprox(arrow.position.y, 0, 'arrow.position.y');
+
+    // Default shape size is 240×48 → start = right-side midpoint of item #0
+    assert.equal(arrow.start.objectId, res.created[0].id, 'start bound to item #0');
+    assertApprox(arrow.start.relativePoint.x, 1, 'start.relativePoint.x');
+    assertApprox(arrow.start.relativePoint.y, 0.5, 'start.relativePoint.y');
+    assertPointApprox(arrow.start.point, { x: 240, y: 924 }, 'start.point');
+    assert.equal(arrow.start.control, 2, 'start.control is RIGHT side');
+
+    // end = left-side midpoint of item #1
+    assert.equal(arrow.end.objectId, res.created[1].id, 'end bound to item #1');
+    assertApprox(arrow.end.relativePoint.x, 0, 'end.relativePoint.x');
+    assertApprox(arrow.end.relativePoint.y, 0.5, 'end.relativePoint.y');
+    assertPointApprox(arrow.end.point, { x: 400, y: 924 }, 'end.point');
+    assert.equal(arrow.end.control, 4, 'end.control is LEFT side');
+  });
+
+  it('explicit center relativePoint anchor is respected', async () => {
+    const res = await timed('add_arrow (center anchors)', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { objectId: S1_id, relativePoint: { x: 0.5, y: 0.5 } },
+        end: { objectId: S2_id, relativePoint: { x: 0.5, y: 0.5 } },
+      })
+    )();
+
+    assert.ok(res.ok, 'addArrow returns ok');
+    assert.ok(res.id, 'returns arrow id');
+    createdIds.push(res.id);
+
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard returns ok after addArrow');
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found in server-persisted content');
+
+    // start: exact S1 center → control null (no side)
+    assert.equal(arrow.start.objectId, S1_id, 'start bound to S1');
+    assertApprox(arrow.start.relativePoint.x, 0.5, 'start.relativePoint.x');
+    assertApprox(arrow.start.relativePoint.y, 0.5, 'start.relativePoint.y');
+    assertPointApprox(arrow.start.point, { x: -374.565, y: 539.87 }, 'start.point (S1 center)');
+    assert.equal(arrow.start.control, null, 'start.control is null at exact center');
+
+    // end: exact S2 center
+    assert.equal(arrow.end.objectId, S2_id, 'end bound to S2');
+    assertApprox(arrow.end.relativePoint.x, 0.5, 'end.relativePoint.x');
+    assertApprox(arrow.end.relativePoint.y, 0.5, 'end.relativePoint.y');
+    assertPointApprox(arrow.end.point, { x: 373.435, y: 556.37 }, 'end.point (S2 center)');
+    assert.equal(arrow.end.control, null, 'end.control is null at exact center');
+  });
+});
+
+// Cleanup for the anchoring tests: delete every created object so the live
+// board is left clean. One try/catch per delete so a single failure doesn't
+// hide the others. MUST flushBoard after the deletes (and before destroying
+// the context) — otherwise the unsynced Yjs deletions are lost.
+after(async function () {
+  if (!shouldRun || !holst || createdIds.length === 0) return;
+  for (const id of createdIds) {
+    try {
+      await holst.deleteObject(BOARD_ID, id);
+    } catch (e) {
+      console.log(`  cleanup: failed to delete ${id}: ${e.message}`);
+    }
+  }
+  try {
+    const flush = await holst.flushBoard(BOARD_ID);
+    if (!flush.ok || !flush.synced) {
+      console.log(`  cleanup: flush not fully synced: ${JSON.stringify(flush)}`);
+    }
+  } catch (e) {
+    console.log(`  cleanup: flush failed: ${e.message}`);
+  }
+  const { browserManager } = await import('../src/cdp.js');
+  await browserManager._destroyContext().catch(() => {});
+});

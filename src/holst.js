@@ -1,10 +1,13 @@
 // Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
+import { randomUUID } from 'node:crypto';
+
 import { browserManager } from './cdp.js';
 import {
   createBoardCache,
   buildBoardSummary,
   searchInBoardContent,
+  resolveArrow,
 } from './logic.js';
 
 // -- board content cache ----------------------------------------------------
@@ -26,6 +29,7 @@ const boardCache = createBoardCache();
  *   objs.update(id, partial) — update fields on an existing object (immediate, no throttle)
  *   objs.remove(id)          — delete an object by id
  *   objs.getDocId(objectId)  — get the documentId field of an object
+ *   objs.getGeometry(ids)    — { [id]: {x,y,width,height} | null } for the given ids
  */
 const OBJECTS_HELPER = `
   function getObjectsAccessor() {
@@ -62,6 +66,25 @@ const OBJECTS_HELPER = `
           if (oid === objectId) return state && state.documentId;
         }
         return null;
+      },
+      getGeometry(ids) {
+        const want = new Set(ids);
+        const out = {};
+        for (const { id, state } of backend.getCurrentState()) {
+          if (!want.has(id)) continue;
+          const s = state || {};
+          const p = s.position;
+          if (
+            p && typeof p === 'object' &&
+            Number.isFinite(p.x) && Number.isFinite(p.y) &&
+            Number.isFinite(s.width) && Number.isFinite(s.height)
+          ) {
+            out[id] = { x: p.x, y: p.y, width: s.width, height: s.height };
+          } else {
+            out[id] = null;
+          }
+        }
+        return out;
       },
     };
   }
@@ -263,6 +286,30 @@ async function getBoardSession(boardId) {
 }
 
 /**
+ * Read board geometry ({x,y,width,height}|null) for the given object ids in ONE
+ * page evaluate. Missing ids are absent from the result; readers treat that as
+ * null. Any failure (unknown schema, evaluate throw) yields an empty map, so
+ * arrow anchoring degrades to the center fallback instead of failing the write.
+ *
+ * @returns {Promise<Map<string, {x,y,width,height}|null>>}
+ */
+async function fetchRectMap(session, ids) {
+  const unique = [...new Set((ids || []).filter((v) => v != null))];
+  if (!unique.length) return new Map();
+  const geo = await session
+    .evaluate(
+      `(() => {
+        ${OBJECTS_HELPER}
+        try {
+          return getObjectsAccessor().getGeometry(${JSON.stringify(unique)});
+        } catch (e) { return {}; }
+      })()`
+    )
+    .catch(() => ({}));
+  return new Map(Object.entries(geo && typeof geo === 'object' ? geo : {}));
+}
+
+/**
  * List boards the logged-in user can access.
  * Combines /gapi/recent/channels with /gapi/workspace/{id}/tree per workspace.
  */
@@ -451,19 +498,23 @@ export function buildObjectFields(item, zIndex) {
   // Number.isFinite check below. That silent coercion is exactly what allowed
   // the 2026-07-17 board corruption (position: { x: null, y: null } survived
   // validation and crashed Firefox's renderer).
-  if (item.x == null) {
+  //
+  // Arrows are the exception: their geometry lives in the endpoints, so x/y
+  // are optional and default to 0 (position {0,0}, matching UI-drawn arrows).
+  const isArrow = item.type === 'arrow';
+  if (item.x == null && !isArrow) {
     // catches both null and undefined (== null, not === null)
     throw new Error(
       `buildObjectFields: item.x must be a finite number, got ${JSON.stringify(item.x)} (type ${item.type})`
     );
   }
-  if (item.y == null) {
+  if (item.y == null && !isArrow) {
     throw new Error(
       `buildObjectFields: item.y must be a finite number, got ${JSON.stringify(item.y)} (type ${item.type})`
     );
   }
-  const x = Number(item.x);
-  const y = Number(item.y);
+  const x = item.x == null ? 0 : Number(item.x);
+  const y = item.y == null ? 0 : Number(item.y);
   if (!Number.isFinite(x)) {
     // catches NaN (from non-numeric strings), Infinity, etc.
     throw new Error(
@@ -644,6 +695,14 @@ function normalizeArrowEndpoint(ep) {
       control: ep.control ?? null,
     };
   }
+  // Already-resolved free endpoint (from resolveArrow): { point, relativePoint, control }.
+  if (ep.point && typeof ep.point === 'object') {
+    return {
+      point: { x: Number(ep.point.x), y: Number(ep.point.y) },
+      relativePoint: ep.relativePoint || { x: 0, y: 0 },
+      control: ep.control ?? null,
+    };
+  }
   // Free point: must have numeric x, y.
   if (ep.x == null || ep.y == null) {
     throw new Error(
@@ -677,35 +736,110 @@ function normalizeArrowEndpoint(ep) {
  * confirmed synced to the server when this returns. Callers that need to read
  * back persisted state should follow with `flushBoard(boardId)`.
  *
- * For arrows that reference other objects, pass `start`/`end` with `objectId`
- * refs via `extraFields`. The caller must create endpoints first, capture their
- * ids, then call `addObjects` again for arrows.
+ * For arrows, x/y are optional (position {0,0}; geometry lives in the
+ * endpoints). Arrow endpoints accept { ref: <index into items> } to link to
+ * objects created in the same batch, { objectId } (auto anchor on the object
+ * border, side facing the other endpoint), or { x, y }. Anchor resolution
+ * happens in Node before the write; any fallbacks are returned as `warnings`
+ * alongside the created ids.
  *
  * For very large batches (hundreds of objects) consider chunking at ~50 items
  * per call to keep the eval payload sane.
  *
  * Validation: each item is validated by buildObjectFields (type enum, finite
- * x/y, sanitized extraFields) BEFORE any page eval. Invalid items throw and
- * no mutation reaches the board. This prevents the corrupt-object class of
- * bug seen on 2026-07-17 (missing `type`, null coordinates).
+ * x/y, sanitized extraFields) BEFORE any write reaches the board. Invalid
+ * items throw and no mutation reaches the board. This prevents the
+ * corrupt-object class of bug seen on 2026-07-17 (missing `type`, null
+ * coordinates).
  */
 export async function addObjects(boardId, items) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new Error('addObjects: items must be a non-empty array');
   }
 
-  // Pre-build fields in Node (validates + sanitizes). We don't know baseZ
-  // until the page tells us maxZ(), so we leave zIndex out here and assign
-  // it page-side. We pass the pre-built fields (minus zIndex/created, which
-  // are page-side concerns) as a JSON payload.
-  const built = items.map((it, i) => {
-    const { fields, text } = buildObjectFields(it, 0); // zIndex placeholder
-    return { index: i, fields, text };
-  });
+  // Pre-assign ids so arrow endpoints can reference items of this same batch.
+  // Page-side generation stays as a fallback in the write loop.
+  for (const it of items) {
+    if (it && typeof it === 'object' && it.id == null) it.id = randomUUID();
+  }
+
+  // Resolve `ref` (index into this batch) on arrow endpoints to objectIds.
+  // Throws before any page eval on an out-of-range ref.
+  const itemIdSet = new Set(items.map((it) => (it && typeof it === 'object' ? it.id : null)));
+  for (const it of items) {
+    if (!it || typeof it !== 'object' || it.type !== 'arrow') continue;
+    const extra = it.extraFields && typeof it.extraFields === 'object' ? it.extraFields : null;
+    if (!extra) continue;
+    for (const key of ['start', 'end']) {
+      const ep = extra[key];
+      if (!ep || typeof ep !== 'object' || ep.ref == null) continue;
+      const idx = ep.ref;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
+        throw new Error(
+          `addObjects: arrow ${key}.ref must be an integer index into items (0..${items.length - 1}), got ${JSON.stringify(idx)}`
+        );
+      }
+      ep.objectId = items[idx].id;
+      delete ep.ref;
+    }
+  }
+
+  // Spec rects for this batch (arrows excluded; simple-text has no predictable
+  // size without explicit width/height, so it stays unanchored → center + warning).
+  const DEFAULT_SIZE = {
+    shape: { width: 240, height: 48 },
+    sticker: { width: 192, height: 192 },
+    frame: { width: 800, height: 600 },
+    stamp: { width: 60, height: 60 },
+  };
+  const specRects = new Map();
+  const externalIds = [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    if (it.type === 'arrow') {
+      const extra = it.extraFields && typeof it.extraFields === 'object' ? it.extraFields : {};
+      for (const key of ['start', 'end']) {
+        const ep = extra[key];
+        if (ep && typeof ep === 'object' && ep.objectId != null && !itemIdSet.has(ep.objectId)) {
+          externalIds.push(ep.objectId);
+        }
+      }
+      continue;
+    }
+    const nx = Number(it.x);
+    const ny = Number(it.y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) continue;
+    const def = DEFAULT_SIZE[it.type];
+    const width = Number(it.width ?? def?.width);
+    const height = Number(it.height ?? def?.height);
+    if (!Number.isFinite(width) || !Number.isFinite(height)) continue;
+    specRects.set(it.id, { x: nx, y: ny, width, height });
+  }
 
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Resolve arrow anchors: batch-spec rects + ONE evaluate for external ids.
+    const rectMap = new Map(specRects);
+    for (const [k, v] of await fetchRectMap(session, externalIds)) rectMap.set(k, v);
+    const warnings = [];
+    for (const it of items) {
+      if (!it || typeof it !== 'object' || it.type !== 'arrow') continue;
+      const extra = it.extraFields;
+      const { start, end, warnings: ws } = resolveArrow(extra.start, extra.end, rectMap);
+      extra.start = start;
+      extra.end = end;
+      warnings.push(...ws);
+    }
+
+    // Pre-build fields in Node (validates + sanitizes). We don't know baseZ
+    // until the page tells us maxZ(), so we leave zIndex out here and assign
+    // it page-side. We pass the pre-built fields (minus zIndex/created, which
+    // are page-side concerns) as a JSON payload.
+    const built = items.map((it, i) => {
+      const { fields, text } = buildObjectFields(it, 0); // zIndex placeholder
+      return { index: i, id: it.id, fields, text };
+    });
     // Step 1: ONE evaluate to create ALL objects.
     // Each object gets a fresh UUID + (if it has text) a fresh docId.
     // zIndex is assigned sequentially above the current max.
@@ -727,7 +861,7 @@ export async function addObjects(boardId, items) {
           const now = Date.now();
           for (let i = 0; i < built.length; i++) {
             const b = built[i];
-            const id = crypto.randomUUID();
+            const id = b.id || crypto.randomUUID();
             const needsDoc = b.text != null && b.text !== '';
             const docId = needsDoc ? crypto.randomUUID() : null;
 
@@ -764,7 +898,12 @@ export async function addObjects(boardId, items) {
     // flushBoard if it needs sync confirmation — Option B contract).
     await flushNow(session);
 
-    return { ok: true, created: created.created, count: created.created.length };
+    return {
+      ok: true,
+      created: created.created,
+      count: created.created.length,
+      warnings,
+    };
   } finally {
     await session.release();
   }
@@ -931,9 +1070,11 @@ export async function addSimpleText(boardId, { text, x, y }) {
 }
 
 /**
- * Add an arrow connecting two points. Each endpoint can either be a free point {x, y}
- * or attached to an object: { objectId, relativePoint: {x, y} } where relativePoint
- * is normalized 0..1 within the object's bounds.
+ * Add an arrow connecting two points or objects. Each endpoint can either be
+ * a free point { x, y }, attached to an object { objectId } — the anchor is
+ * then auto-placed on the border side facing the other endpoint (side
+ * midpoint, like the Holst UI) — or an explicit { objectId, relativePoint }.
+ * Returns { ok, id, warnings }.
  */
 export async function addArrow(boardId, {
   start,           // { x, y } | { objectId, relativePoint: {x, y} }
@@ -944,16 +1085,18 @@ export async function addArrow(boardId, {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    const rectMap = await fetchRectMap(session, [start?.objectId, end?.objectId]);
+    const { start: resolvedStart, end: resolvedEnd, warnings } = resolveArrow(start, end, rectMap);
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
-          const Yjs = window.Yjs;
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
-          const start = ${JSON.stringify(start)};
-          const end = ${JSON.stringify(end)};
-          // Normalize endpoints to Holst format
+          const start = ${JSON.stringify(resolvedStart)};
+          const end = ${JSON.stringify(resolvedEnd)};
+          // Normalize endpoints to Holst format (passthrough: anchors are
+          // pre-computed in Node by resolveArrow)
           function normalize(ep) {
             if (ep.objectId) {
               return {
@@ -987,7 +1130,7 @@ export async function addArrow(boardId, {
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
-    return result;
+    return { ...result, warnings };
   } finally {
     await session.release();
   }

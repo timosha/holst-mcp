@@ -13,9 +13,12 @@ import {
   findNearestSection,
   buildBoardSummary,
   searchInBoardContent,
+  computeBorderAnchor,
+  deriveAnchorFromRelative,
+  resolveArrow,
 } from '../src/logic.js';
-import { buildObjectFields } from '../src/holst.js';
-import { clearStaleSingletonLocks } from '../src/cdp.js';
+import { buildObjectFields, addArrow, addObjects } from '../src/holst.js';
+import { browserManager, clearStaleSingletonLocks } from '../src/cdp.js';
 import { getHolstConfig } from '../src/config.js';
 
 // ---------------------------------------------------------------------------
@@ -1216,5 +1219,449 @@ describe('browserHeadless env parsing', () => {
   it('treats any other value as headless', () => {
     assert.equal(headlessWith('no'), true);
     assert.equal(headlessWith('off'), true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Arrow anchors: computeBorderAnchor / deriveAnchorFromRelative / resolveArrow
+// ---------------------------------------------------------------------------
+//
+// Golden rects extracted (via get_board_content) from a board where the user
+// drew the two arrows MANUALLY in the Holst UI — these are the exact border
+// anchors the UI produced. Control codes: top=1, right=2, bottom=3, left=4.
+
+const GOLDEN_A = { x: -447, y: -131.97, width: 144.87, height: 143.68 };
+const GOLDEN_B = { x: 301, y: -115.47, width: 144.87, height: 143.68 };
+
+/** deep-equal with a tolerance for numbers (golden rects carry float dust). */
+function assertClose(actual, expected, eps = 1e-6) {
+  if (typeof expected === 'number' && typeof actual === 'number') {
+    assert.ok(
+      Math.abs(actual - expected) <= eps,
+      `expected ${actual} to be within ${eps} of ${expected}`
+    );
+    return;
+  }
+  if (Array.isArray(expected)) {
+    assert.ok(Array.isArray(actual), `expected array, got ${typeof actual}`);
+    assert.equal(actual.length, expected.length);
+    expected.forEach((v, i) => assertClose(actual[i], v, eps));
+    return;
+  }
+  if (expected && typeof expected === 'object') {
+    assert.ok(actual && typeof actual === 'object', `expected object, got ${typeof actual}`);
+    for (const k of Object.keys(expected)) assertClose(actual[k], expected[k], eps);
+    return;
+  }
+  assert.deepStrictEqual(actual, expected);
+}
+
+// T1–T7: computeBorderAnchor
+
+describe('computeBorderAnchor', () => {
+  it('T1: golden A → B anchors on the RIGHT side midpoint (matches manually drawn arrow)', () => {
+    assertClose(
+      computeBorderAnchor(GOLDEN_A, { x: 373.435, y: -43.63 }),
+      { relativePoint: { x: 1, y: 0.5 }, point: { x: -302.13, y: -60.13 }, control: 2 }
+    );
+  });
+
+  it('T2: golden B → A anchors on the LEFT side midpoint', () => {
+    assertClose(
+      computeBorderAnchor(GOLDEN_B, { x: -374.565, y: -60.13 }),
+      { relativePoint: { x: 0, y: 0.5 }, point: { x: 301, y: -43.63 }, control: 4 }
+    );
+  });
+
+  it('T3: target below center → BOTTOM side', () => {
+    assertClose(
+      computeBorderAnchor({ x: 0, y: 0, width: 100, height: 100 }, { x: 50, y: 350 }),
+      { relativePoint: { x: 0.5, y: 1 }, point: { x: 50, y: 100 }, control: 3 }
+    );
+  });
+
+  it('T4: target above center → TOP side', () => {
+    assertClose(
+      computeBorderAnchor({ x: 0, y: 300, width: 100, height: 100 }, { x: 50, y: 50 }),
+      { relativePoint: { x: 0.5, y: 0 }, point: { x: 50, y: 300 }, control: 1 }
+    );
+  });
+
+  it('T5: exact 45° tie resolves to RIGHT (|dx| >= |dy|)', () => {
+    assertClose(
+      computeBorderAnchor({ x: 0, y: 0, width: 100, height: 100 }, { x: 150, y: 150 }),
+      { relativePoint: { x: 1, y: 0.5 }, point: { x: 100, y: 50 }, control: 2 }
+    );
+  });
+
+  it('T6: target at rect center → null (no side to pick)', () => {
+    assert.equal(
+      computeBorderAnchor({ x: 0, y: 0, width: 100, height: 100 }, { x: 50, y: 50 }),
+      null
+    );
+  });
+
+  it('T7: zero-width rect → RIGHT with degenerate relativePoint {0.5, 0.5}', () => {
+    assertClose(
+      computeBorderAnchor({ x: 0, y: 0, width: 0, height: 100 }, { x: 50, y: 50 }),
+      { relativePoint: { x: 0.5, y: 0.5 }, point: { x: 0, y: 50 }, control: 2 }
+    );
+  });
+
+  it('guards non-finite rects', () => {
+    assert.equal(computeBorderAnchor(null, { x: 1, y: 1 }), null);
+    assert.equal(
+      computeBorderAnchor({ x: NaN, y: 0, width: 10, height: 10 }, { x: 1, y: 1 }),
+      null
+    );
+  });
+});
+
+// T8–T13: deriveAnchorFromRelative
+
+describe('deriveAnchorFromRelative', () => {
+  it('T8: golden A rel {0.5, 1} → bottom-center point, control 3', () => {
+    assertClose(
+      deriveAnchorFromRelative(GOLDEN_A, { x: 0.5, y: 1 }),
+      { relativePoint: { x: 0.5, y: 1 }, point: { x: -374.565, y: 11.71 }, control: 3 }
+    );
+  });
+
+  it('T9: golden B rel {0.5, 0} → top-center point, control 1', () => {
+    assertClose(
+      deriveAnchorFromRelative(GOLDEN_B, { x: 0.5, y: 0 }),
+      { relativePoint: { x: 0.5, y: 0 }, point: { x: 373.435, y: -115.47 }, control: 1 }
+    );
+  });
+
+  it('T10: rel {1, 1} on {0,0,100,100} → point {100,100}, control 2 (right wins the corner)', () => {
+    assert.deepEqual(deriveAnchorFromRelative({ x: 0, y: 0, width: 100, height: 100 }, { x: 1, y: 1 }), {
+      relativePoint: { x: 1, y: 1 },
+      point: { x: 100, y: 100 },
+      control: 2,
+    });
+  });
+
+  it('T11: rel {0.25, 0.5} → point {25,50}, control 4 (left is nearest)', () => {
+    assert.deepEqual(deriveAnchorFromRelative({ x: 0, y: 0, width: 100, height: 100 }, { x: 0.25, y: 0.5 }), {
+      relativePoint: { x: 0.25, y: 0.5 },
+      point: { x: 25, y: 50 },
+      control: 4,
+    });
+  });
+
+  it('T12: rel {0.5, 0.5} → center point, control null', () => {
+    assert.deepEqual(deriveAnchorFromRelative({ x: 0, y: 0, width: 100, height: 100 }, { x: 0.5, y: 0.5 }), {
+      relativePoint: { x: 0.5, y: 0.5 },
+      point: { x: 50, y: 50 },
+      control: null,
+    });
+  });
+
+  it('T13: rel {1.2, -0.1} clamps to {1, 0}', () => {
+    const r = deriveAnchorFromRelative({ x: 0, y: 0, width: 100, height: 100 }, { x: 1.2, y: -0.1 });
+    assert.deepEqual(r.relativePoint, { x: 1, y: 0 });
+  });
+
+  it('non-finite rel components default to 0.5', () => {
+    const r = deriveAnchorFromRelative({ x: 0, y: 0, width: 100, height: 100 }, { x: 'x', y: NaN });
+    assert.deepEqual(r.relativePoint, { x: 0.5, y: 0.5 });
+    assert.equal(r.control, null);
+  });
+});
+
+// T14–T16: resolveArrow
+
+describe('resolveArrow', () => {
+  const goldenMap = () => new Map([['A', GOLDEN_A], ['B', GOLDEN_B]]);
+
+  it('T14: attached start auto-anchors LEFT facing a free end; free end passes through', () => {
+    // Free end sits clearly left of A's center (-374.565) so the facing side is LEFT.
+    const { start, end, warnings } = resolveArrow(
+      { objectId: 'A' },
+      { x: -1000, y: -60 },
+      goldenMap()
+    );
+    assertClose(start, {
+      objectId: 'A',
+      point: { x: -447, y: -60.13 },
+      relativePoint: { x: 0, y: 0.5 },
+      control: 4,
+    });
+    assert.deepEqual(end, {
+      point: { x: -1000, y: -60 },
+      relativePoint: { x: 0, y: 0 },
+      control: null,
+    });
+    assert.deepEqual(warnings, []);
+  });
+
+  it('T15: dangling objectId falls back to {0.5,0.5} center anchor with warnings, never throws', () => {
+    const { start, end, warnings } = resolveArrow(
+      { objectId: 'A' },
+      { objectId: 'B' },
+      new Map([['A', GOLDEN_A]])
+    );
+    assert.equal(end.objectId, 'B');
+    assert.deepEqual(end, {
+      objectId: 'B',
+      point: { x: 0, y: 0 },
+      relativePoint: { x: 0.5, y: 0.5 },
+      control: null,
+    });
+    // start auto-anchoring degrades to A's center (peer has no geometry)
+    assertClose(start, {
+      objectId: 'A',
+      point: { x: -374.565, y: -60.13 },
+      relativePoint: { x: 0.5, y: 0.5 },
+      control: null,
+    });
+    assert.equal(warnings.length, 2);
+    assert.match(warnings.join('\n'), /objectId "B"/);
+  });
+
+  it('T16: start === end on the same object → both fall back with warnings, no throw', () => {
+    const { start, end, warnings } = resolveArrow(
+      { objectId: 'A' },
+      { objectId: 'A' },
+      goldenMap()
+    );
+    assert.equal(start.objectId, 'A');
+    assert.equal(end.objectId, 'A');
+    assert.deepEqual(start.relativePoint, { x: 0.5, y: 0.5 });
+    assert.deepEqual(end.relativePoint, { x: 0.5, y: 0.5 });
+    assert.equal(start.control, null);
+    assert.equal(end.control, null);
+    assert.equal(warnings.length, 2);
+  });
+
+  it('explicit numeric relativePoint derives point/control; clamped values warn', () => {
+    const { start, warnings } = resolveArrow(
+      { objectId: 'A', relativePoint: { x: 1.5, y: 0.5 } },
+      { x: 0, y: 0 },
+      goldenMap()
+    );
+    assertClose(start, {
+      objectId: 'A',
+      point: { x: -302.13, y: -60.13 },
+      relativePoint: { x: 1, y: 0.5 },
+      control: 2,
+    });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /clamped/);
+  });
+
+  it('non-numeric relativePoint is ignored with a warning and auto-anchoring takes over', () => {
+    const { start, warnings } = resolveArrow(
+      { objectId: 'A', relativePoint: { x: 'left', y: null } },
+      { x: 400, y: -60 },
+      goldenMap()
+    );
+    assert.equal(start.control, 2); // auto: right side faces the free point
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /not numeric/);
+  });
+
+  it('throws on an endpoint with neither objectId nor finite x/y', () => {
+    assert.throws(
+      () => resolveArrow({ x: 0 }, { x: 1, y: 2 }, goldenMap()),
+      /start endpoint must have either/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// addArrow / addObjects against a fake board session
+// ---------------------------------------------------------------------------
+
+describe('arrow anchoring through the write path (fake session)', () => {
+  const ID_A = '11111111-1111-4111-8111-111111111111';
+  const ID_B = '22222222-2222-4222-8222-222222222222';
+
+  // Installs a fake browser session: geometry evaluates return the golden
+  // rect map, write evaluates capture their payload and echo the pre-assigned
+  // ids back (mirroring the page-side loop). Returns an undo function.
+  function installFakeSession({ geometry = {}, writable = true } = {}) {
+    const calls = [];
+    const session = {
+      evaluate: async (expr) => {
+        calls.push(expr);
+        // The call site is `getObjectsAccessor().getGeometry(...)` — the helper
+        // DEFINITION (embedded in every expr) has no dot before getGeometry.
+        if (expr.includes('.getGeometry(')) return { ...geometry };
+        const m = expr.match(/const built = (\[.*?\]);/s);
+        const built = m ? JSON.parse(m[1]) : [];
+        return {
+          ok: true,
+          id: writable ? 'arrow-1' : undefined,
+          created: built.map((b) => ({
+            index: b.index,
+            id: b.id || `fake-${b.index}`,
+            docId: null,
+            text: b.text != null ? b.text : null,
+          })),
+        };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      calls,
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  // T17
+  it('add_arrow with bare objectIds writes golden border anchors, position {0,0}, no warnings', async () => {
+    const { calls, restore } = installFakeSession({
+      geometry: { [ID_A]: GOLDEN_A, [ID_B]: GOLDEN_B },
+    });
+    try {
+      const result = await addArrow('board-1', {
+        start: { objectId: ID_A },
+        end: { objectId: ID_B },
+      });
+      assert.deepEqual(result.warnings, []);
+      assert.equal(result.ok, true);
+      assert.equal(calls.length, 2);
+
+      const write = calls[1];
+      const m = write.match(/const start = (.+?);\s*const end = (.+?);/s);
+      assert.ok(m, 'write payload must embed the resolved endpoints');
+      const start = JSON.parse(m[1]);
+      const end = JSON.parse(m[2]);
+      assertClose(start, {
+        objectId: ID_A,
+        point: { x: -302.13, y: -60.13 },
+        relativePoint: { x: 1, y: 0.5 },
+        control: 2,
+      });
+      assertClose(end, {
+        objectId: ID_B,
+        point: { x: 301, y: -43.63 },
+        relativePoint: { x: 0, y: 0.5 },
+        control: 4,
+      });
+      assert.ok(write.includes("position: { x: 0, y: 0 }"), 'arrow position must stay {0,0}');
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_arrow with a dangling objectId still writes and reports a warning', async () => {
+    const { calls, restore } = installFakeSession({
+      geometry: { [ID_A]: GOLDEN_A }, // ID_B missing on the board
+    });
+    try {
+      const result = await addArrow('board-1', {
+        start: { objectId: ID_A },
+        end: { objectId: ID_B },
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.warnings.length, 2);
+      assert.match(result.warnings.join('\n'), new RegExp(`objectId "${ID_B}"`));
+      const m = calls[1].match(/const end = (.+?);/s);
+      const end = JSON.parse(m[1]);
+      assert.deepEqual(end, {
+        objectId: ID_B,
+        point: { x: 0, y: 0 },
+        relativePoint: { x: 0.5, y: 0.5 },
+        control: null,
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  // T18
+  it('add_objects resolves {ref} endpoints in the same batch with border anchors', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      const result = await addObjects('board-1', [
+        { type: 'shape', x: 0, y: 0, width: 240, height: 48, text: 'A' },
+        { type: 'shape', x: 400, y: 0, width: 240, height: 48, text: 'B' },
+        { type: 'arrow', extraFields: { start: { ref: 0 }, end: { ref: 1 } } },
+      ]);
+      assert.deepEqual(result.warnings, []);
+      assert.equal(result.created.length, 3);
+      const [idA, idB] = [result.created[0].id, result.created[1].id];
+
+      const write = calls[0];
+      assert.ok(write.includes(idA) && write.includes(idB), 'write evaluate must receive pre-assigned item ids');
+      const built = JSON.parse(write.match(/const built = (\[.*?\]);/s)[1]);
+      const arrow = built[2].fields;
+      assert.equal(arrow.start.objectId, idA);
+      assert.equal(arrow.end.objectId, idB);
+      assertClose(arrow.start, {
+        objectId: idA,
+        point: { x: 240, y: 24 },
+        relativePoint: { x: 1, y: 0.5 },
+        control: 2,
+      });
+      assertClose(arrow.end, {
+        objectId: idB,
+        point: { x: 400, y: 24 },
+        relativePoint: { x: 0, y: 0.5 },
+        control: 4,
+      });
+      assert.ok(!('ref' in built[2].fields.start));
+    } finally {
+      restore();
+    }
+  });
+
+  // T19
+  it('add_objects throws on an out-of-range ref before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () =>
+          addObjects('board-1', [
+            { type: 'shape', x: 0, y: 0 },
+            { type: 'arrow', extraFields: { start: { ref: 5 }, end: { x: 1, y: 1 } } },
+          ]),
+        /arrow start\.ref must be an integer index into items/
+      );
+      assert.equal(calls.length, 0, 'no evaluate may run for an invalid ref');
+    } finally {
+      restore();
+    }
+  });
+
+  // T20
+  it('add_objects: arrow without x/y is ok (position {0,0}); sticker without x/y still throws', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      const result = await addObjects('board-1', [
+        { type: 'arrow', extraFields: { start: { x: 0, y: 0 }, end: { x: 100, y: 0 } } },
+      ]);
+      assert.deepEqual(result.warnings, []);
+      const built = JSON.parse(calls[0].match(/const built = (\[.*?\]);/s)[1]);
+      assert.deepEqual(built[0].fields.position, { x: 0, y: 0 });
+
+      await assert.rejects(
+        () => addObjects('board-1', [{ type: 'sticker', text: 'no coords' }]),
+        /item\.x must be a finite number, got undefined/
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_objects: simple-text without explicit size anchors at center with a warning', async () => {
+    const { restore } = installFakeSession({});
+    try {
+      const result = await addObjects('board-1', [
+        { type: 'simple-text', x: 0, y: 0, text: 'label' },
+        { type: 'arrow', extraFields: { start: { ref: 0 }, end: { x: 500, y: 0 } } },
+      ]);
+      assert.equal(result.warnings.length, 1);
+      assert.match(result.warnings[0], /no geometry on the board|coincident centers/);
+    } finally {
+      restore();
+    }
   });
 });
