@@ -4,6 +4,41 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-10-06
+
+### Added
+- **`parentId` on all creation tools.** `add_sticker`, `add_shape`,
+  `add_simple_text`, `add_arrow`, `add_stamp` and every `add_objects` item
+  accept an optional `parentId` — the id of an existing frame. The object
+  belongs to that frame and moves together with it when the frame is dragged
+  (frames themselves always stay top-level). In `add_objects` the item-level
+  `parentId` may also be `{ "ref": <index> }` — the id of an object created
+  from an earlier item of the same batch (same mechanism as arrow endpoints).
+  `extraFields` still cannot override `parentId` — the explicit parameter wins.
+
+### Changed
+- `move_object` on a frame now moves its direct children too: every object
+  with `parentId === <frame id>` is shifted by the same delta, matching what
+  the Holst UI does when a frame is dragged (child coordinates stay absolute).
+
+### Fixed
+- **`move_object`, `resize_object` and `set_color` now actually persist.**
+  These writes went through `backendService.update(id, fields)`, whose second
+  argument is a history flag / throttle key, not content — the fields were
+  silently dropped on BOTH board schemas (the persisted diff is computed from
+  the app's internal state model, which MCP never touches, so it was always
+  empty). All three now write each field directly into the Yjs structures —
+  schema-aware: the new `backendService.yKeyValues` kv store, or the old
+  `yThrottleBackend.backend.objectsMap` Y.Map — inside a single
+  `yDoc.transact(..., 'WITHOUT_HISTORY')` with an `updated: { a, t }`
+  timestamp written alongside. After the write they wait for the server ack
+  (up to 5s, with a fallback flush — the tool never hangs) before the browser
+  context is released, so the pending sync can no longer be dropped on
+  context teardown.
+- **Frame moves propagate to children (`parentId`).** `move_object` on a
+  frame writes the frame and all its direct children (shifted by the same
+  delta) in ONE transact, so children follow the frame on both board schemas.
+
 ## [0.4.0] - 2026-10-06
 
 ### Added

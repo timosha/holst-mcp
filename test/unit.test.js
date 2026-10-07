@@ -17,7 +17,15 @@ import {
   deriveAnchorFromRelative,
   resolveArrow,
 } from '../src/logic.js';
-import { buildObjectFields, addArrow, addObjects } from '../src/holst.js';
+import {
+  buildObjectFields,
+  addArrow,
+  addObjects,
+  addSticker,
+  moveObject,
+  resizeObject,
+  setColor,
+} from '../src/holst.js';
 import { browserManager, clearStaleSingletonLocks } from '../src/cdp.js';
 import { getHolstConfig } from '../src/config.js';
 
@@ -428,9 +436,23 @@ describe('buildObjectFields', () => {
     assert.equal(fields.width, 50, 'core width (from item) must win');
     assert.equal(fields.height, 60, 'core height (from item) must win');
     assert.equal(fields.documentId, null, 'documentId is page-side, must be null here');
-    assert.equal(fields.parentId, null, 'parentId must be null');
+    assert.equal(fields.parentId, null, 'parentId must be null when no explicit parentId is passed');
     assert.equal(fields.updated, null, 'updated must be null');
     assert.ok(fields.created && fields.created.a === 0, 'created must be core value');
+  });
+
+  it('sets fields.parentId from the explicit argument', () => {
+    const { fields } = buildObjectFields({ type: 'sticker', x: 0, y: 0 }, 0, 'frame-abc');
+    assert.equal(fields.parentId, 'frame-abc');
+  });
+
+  it('explicit parentId argument wins over extraFields.parentId (which is still stripped)', () => {
+    const { fields } = buildObjectFields(
+      { type: 'sticker', x: 0, y: 0, extraFields: { parentId: 'fake-parent' } },
+      0,
+      'real-frame'
+    );
+    assert.equal(fields.parentId, 'real-frame', 'explicit parentId wins');
   });
 
   it('preserves non-reserved extraFields (fillColor, strokeColor, labelText, etc.)', () => {
@@ -1662,6 +1684,475 @@ describe('arrow anchoring through the write path (fake session)', () => {
       assert.match(result.warnings[0], /no geometry on the board|coincident centers/);
     } finally {
       restore();
+    }
+  });
+
+  // T21
+  it('add_objects: string parentId passes through; {ref} resolves to the batch item id', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      const result = await addObjects('board-1', [
+        { type: 'frame', x: 0, y: 0, extraFields: { labelText: 'F' } },
+        { type: 'sticker', x: 10, y: 10, text: 's', parentId: 'existing-frame' },
+        { type: 'shape', x: 20, y: 20, parentId: { ref: 0 } },
+      ]);
+      const built = JSON.parse(calls[0].match(/const built = (\[.*?\]);/s)[1]);
+      assert.equal(built[0].fields.parentId, null, 'frame without parentId stays top-level');
+      assert.equal(built[1].fields.parentId, 'existing-frame');
+      assert.equal(built[2].fields.parentId, result.created[0].id, '{ref} resolves to the batch item id');
+    } finally {
+      restore();
+    }
+  });
+
+  // T22
+  it('add_objects throws on an out-of-range parentId.ref before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () => addObjects('board-1', [{ type: 'sticker', x: 0, y: 0, parentId: { ref: 7 } }]),
+        /parentId\.ref must be an integer index into items/
+      );
+      assert.equal(calls.length, 0, 'no evaluate may run for an invalid parentId.ref');
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parentId pass-through on add* functions (fake session)
+// ---------------------------------------------------------------------------
+
+describe('parentId pass-through on add* (fake session)', () => {
+  // Captures every evaluate; the creation eval embeds `parentId: <json>`
+  // directly in its fields object, so we regex it back out. (The helper
+  // DEFINITION embedded in every expr has no `objs.add(fields, newId)`.)
+  function installCaptureSession() {
+    const exprs = [];
+    const session = {
+      evaluate: async (expr) => {
+        exprs.push(expr);
+        if (expr.includes('yDocs.has(')) return true; // setDocumentText poll
+        return { ok: true };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      exprs,
+      parentIdPayload: () => {
+        const write = exprs.find((e) => e.includes('objs.add(fields, newId)'));
+        const m = write && write.match(/parentId: (null|"(?:[^"\\]|\\.)*")/);
+        return m ? JSON.parse(m[1]) : undefined;
+      },
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  // T23
+  it('add_sticker writes parentId into fields when passed', async () => {
+    const { parentIdPayload, restore } = installCaptureSession();
+    try {
+      await addSticker('board-1', { text: 'hi', x: 1, y: 2, parentId: 'frame-abc' });
+      assert.equal(parentIdPayload(), 'frame-abc');
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_sticker writes parentId: null by default', async () => {
+    const { parentIdPayload, restore } = installCaptureSession();
+    try {
+      await addSticker('board-1', { text: 'hi', x: 1, y: 2 });
+      assert.equal(parentIdPayload(), null);
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// moveObject: frame drag propagates to direct children (fake session)
+// ---------------------------------------------------------------------------
+
+describe('moveObject frame-children propagation (fake session)', () => {
+  // Minimal objs-helper mock: the read phase (objs.list()) is answered from a
+  // plain { id: state } map, the write phase (const updates = [...]) is
+  // parsed back out of the expr and applied to the same map.
+  function installMoveSession(objects) {
+    const calls = [];
+    const session = {
+      evaluate: async (expr) => {
+        calls.push(expr);
+        if (expr.includes('objs.list()')) {
+          const targetId = JSON.parse(expr.match(/const targetId = ("(?:[^"\\]|\\.)*");/)[1]);
+          const entries = Object.entries(objects).map(([id, state]) => ({ id, state }));
+          const self = entries.find((e) => e.id === targetId);
+          const children =
+            self && self.state.type === 'frame'
+              ? entries.filter((e) => e.id !== targetId && e.state.parentId === targetId)
+              : [];
+          return {
+            ok: true,
+            type: self ? self.state.type || null : null,
+            position: self ? self.state.position || null : null,
+            children: children.map((e) => ({ id: e.id, position: e.state.position || null })),
+          };
+        }
+        const m = expr.match(/const updates = (\[.*?\]);/s);
+        const updates = m ? JSON.parse(m[1]) : [];
+        for (const u of updates) {
+          objects[u.id] = { ...(objects[u.id] || {}), position: u.position };
+        }
+        return { ok: true, movedChildren: updates.length - 1 };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      calls,
+      objects,
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  // T24
+  it('moving a frame shifts direct children by the same delta', async () => {
+    const objects = {
+      frame1: { type: 'frame', position: { x: 100, y: 100 } },
+      child1: { type: 'sticker', parentId: 'frame1', position: { x: 150, y: 160 } },
+      child2: { type: 'shape', parentId: 'frame1', position: { x: 300, y: 220 } },
+      outsider: { type: 'sticker', position: { x: 0, y: 0 } },
+    };
+    const { objects: objs, restore } = installMoveSession(objects);
+    try {
+      const result = await moveObject('board-1', 'frame1', { x: 250, y: 180 });
+      assert.equal(result.ok, true);
+      assert.equal(result.movedChildren, 2);
+      assert.deepEqual(objs.frame1.position, { x: 250, y: 180 });
+      assert.deepEqual(objs.child1.position, { x: 300, y: 240 }, 'child shifts by the same delta');
+      assert.deepEqual(objs.child2.position, { x: 450, y: 300 });
+      assert.deepEqual(objs.outsider.position, { x: 0, y: 0 }, 'non-child must not move');
+    } finally {
+      restore();
+    }
+  });
+
+  // T25
+  it('moving a non-frame updates only the object itself (no children touched)', async () => {
+    const objects = {
+      sticker1: { type: 'sticker', position: { x: 10, y: 10 } },
+      child1: { type: 'sticker', parentId: 'sticker1', position: { x: 50, y: 50 } },
+    };
+    const { objects: objs, restore } = installMoveSession(objects);
+    try {
+      const result = await moveObject('board-1', 'sticker1', { x: 30, y: 40 });
+      assert.equal(result.ok, true);
+      assert.equal(result.movedChildren, 0);
+      assert.deepEqual(objs.sticker1.position, { x: 30, y: 40 });
+      assert.deepEqual(objs.child1.position, { x: 50, y: 50 });
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// moveObject / resizeObject / setColor: direct-Y patch writes (fake session)
+// ---------------------------------------------------------------------------
+//
+// Regression coverage for the backendService.update() bug: its 2nd argument is
+// a history flag / throttle key, not content, so move/resize/setColor silently
+// persisted nothing on BOTH board schemas. The fix writes fields directly into
+// the Yjs structures (schema-aware) inside ONE transact with origin
+// 'WITHOUT_HISTORY', then waits for the server ack before the page is
+// released.
+//
+// The write evaluates embed a self-contained in-page helper
+// (applyDirectPatches) that only touches window.ds — so beyond regex-capture
+// checks, each test evals the captured expression against a mocked window.ds.
+// The mock exposes ONLY the schema under test, so if the code picked the wrong
+// schema path, the patch would land in `missing` and the write would fail.
+
+describe('direct-Y patch writes: moveObject / resizeObject / setColor (fake session)', () => {
+  /**
+   * @param {object} opts
+   * @param {'new'|'old'} opts.schema    — which backendService shape to expose
+   * @param {object} opts.objects        — { id: state } for the read phase
+   * @param {boolean[]} opts.unsyncedQueue — answers for hasUnsyncedChanges$ polls
+   * @param {boolean} [opts.unsyncedDefault] — answer once the queue is empty
+   */
+  function installPatchSession({ schema = 'new', objects = {}, unsyncedQueue = [], unsyncedDefault = false } = {}) {
+    const exprs = [];
+    // Mock Y structures shared across this session's evals.
+    const kvRecs = new Map();  // new schema: id -> kv-facade record
+    const mapRecs = new Map(); // old schema: id -> entry-Y.Map-like record
+    const transacts = [];      // [{ origin }]
+    for (const id of Object.keys(objects)) {
+      const make = () => ({ sets: [], set(k, v) { this.sets.push([k, v]); } });
+      kvRecs.set(id, make());
+      mapRecs.set(id, make());
+    }
+    const mockDs = {
+      backendService:
+        schema === 'new'
+          ? { yKeyValues: { get: (id) => kvRecs.get(id) || null } }
+          : { yThrottleBackend: { backend: { objectsMap: { get: (id) => mapRecs.get(id) || null } } } },
+      yPersistence: {
+        yDoc: {
+          transact(fn, origin) {
+            transacts.push({ origin });
+            fn();
+          },
+        },
+      },
+    };
+    const session = {
+      evaluate: async (expr) => {
+        exprs.push(expr);
+        if (expr.includes('objs.list()')) {
+          // moveObject read phase — same answers as the real objs.list() scan
+          const targetId = JSON.parse(expr.match(/const targetId = ("(?:[^"\\]|\\.)*");/)[1]);
+          const entries = Object.entries(objects).map(([id, state]) => ({ id, state }));
+          const self = entries.find((e) => e.id === targetId);
+          const children =
+            self && self.state.type === 'frame'
+              ? entries.filter((e) => e.id !== targetId && e.state.parentId === targetId)
+              : [];
+          return {
+            ok: true,
+            type: self ? self.state.type || null : null,
+            position: self ? self.state.position || null : null,
+            children: children.map((e) => ({ id: e.id, position: e.state.position || null })),
+          };
+        }
+        if (expr.includes('applyDirectPatches')) {
+          // Really run the in-page helper against the mocked window.ds.
+          globalThis.window = { ds: mockDs };
+          try {
+            return (0, eval)(expr);
+          } finally {
+            delete globalThis.window;
+          }
+        }
+        if (expr.includes('hasUnsyncedChanges$')) {
+          return unsyncedQueue.length ? unsyncedQueue.shift() : unsyncedDefault;
+        }
+        return undefined; // flushNow probes
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      exprs,
+      transacts,
+      kvRecs,
+      mapRecs,
+      writeExpr: () => exprs.find((e) => e.includes('applyDirectPatches')),
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  it('new schema (yKeyValues present): move writes position+updated via facade.set in ONE WITHOUT_HISTORY transact', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: { st1: { type: 'sticker', position: { x: 1, y: 2 } } },
+    });
+    try {
+      const result = await moveObject('board-1', 'st1', { x: 10, y: 20 });
+      assert.equal(result.ok, true);
+      assert.equal(result.schema, 'yKeyValues', 'the yKeyValues branch must be used when it is present');
+      assert.equal(result.appliedCount, 1);
+      assert.equal(result.movedChildren, 0);
+
+      assert.equal(fake.transacts.length, 1, 'exactly one transact');
+      assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+
+      const sets = fake.kvRecs.get('st1').sets;
+      assert.deepEqual(sets[0], ['position', { x: 10, y: 20 }]);
+      assert.equal(sets[1][0], 'updated', 'an `updated` timestamp must be written alongside');
+      assert.equal(sets[1][1].a, 0);
+      assert.equal(typeof sets[1][1].t, 'number');
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('old schema (only objectsMap): move writes through the entry Y.Map in ONE WITHOUT_HISTORY transact', async () => {
+    const fake = installPatchSession({
+      schema: 'old',
+      objects: { st1: { type: 'sticker', position: { x: 1, y: 2 } } },
+    });
+    try {
+      const result = await moveObject('board-1', 'st1', { x: 30, y: 40 });
+      assert.equal(result.ok, true);
+      assert.equal(result.schema, 'objectsMap', 'the objectsMap branch must be used when only it exists');
+
+      assert.equal(fake.transacts.length, 1);
+      assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+
+      const sets = fake.mapRecs.get('st1').sets;
+      assert.deepEqual(sets[0], ['position', { x: 30, y: 40 }]);
+      assert.equal(sets[1][0], 'updated');
+      assert.equal(sets[1][1].a, 0);
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('the write eval embeds the WITHOUT_HISTORY transact origin (regex capture)', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: { st1: { type: 'sticker', position: { x: 0, y: 0 } } },
+    });
+    try {
+      await moveObject('board-1', 'st1', { x: 5, y: 5 });
+      const write = fake.writeExpr();
+      assert.match(write, /transact\(/, 'writes must go through yDoc.transact');
+      assert.ok(write.includes("'WITHOUT_HISTORY'"), 'transact origin must be WITHOUT_HISTORY');
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('moveObject on a frame writes frame + all direct children in ONE transact', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: {
+        frame1: { type: 'frame', position: { x: 100, y: 100 } },
+        child1: { type: 'sticker', parentId: 'frame1', position: { x: 150, y: 160 } },
+        child2: { type: 'shape', parentId: 'frame1', position: { x: 300, y: 220 } },
+        outsider: { type: 'sticker', position: { x: 0, y: 0 } },
+      },
+    });
+    try {
+      const result = await moveObject('board-1', 'frame1', { x: 250, y: 180 });
+      assert.equal(result.ok, true);
+      assert.equal(result.movedChildren, 2);
+
+      // regex-capture: the single write eval embeds the FULL write set
+      const write = fake.writeExpr();
+      const m = write.match(/const updates = (\[.*?\]);/s);
+      assert.ok(m, 'write payload must embed the updates array');
+      const updates = JSON.parse(m[1]);
+      assert.deepEqual(
+        updates.map((u) => u.id).sort(),
+        ['child1', 'child2', 'frame1'],
+        'frame + children must be written by the SAME evaluate'
+      );
+
+      // ...and ONE transact carries every write
+      assert.equal(fake.transacts.length, 1);
+      assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+      assert.deepEqual(fake.kvRecs.get('frame1').sets[0], ['position', { x: 250, y: 180 }]);
+      assert.deepEqual(fake.kvRecs.get('child1').sets[0], ['position', { x: 300, y: 240 }]);
+      assert.deepEqual(fake.kvRecs.get('child2').sets[0], ['position', { x: 450, y: 300 }]);
+      assert.equal(fake.kvRecs.get('outsider').sets.length, 0, 'non-child must not be touched');
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('resizeObject writes width/height through the same direct-Y path', async () => {
+    const fake = installPatchSession({
+      schema: 'old',
+      objects: { sh1: { type: 'shape', position: { x: 0, y: 0 } } },
+    });
+    try {
+      const result = await resizeObject('board-1', 'sh1', { width: 300 });
+      assert.equal(result.ok, true);
+      assert.equal(result.schema, 'objectsMap');
+      assert.equal(fake.transacts.length, 1);
+      assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+      const sets = fake.mapRecs.get('sh1').sets;
+      assert.deepEqual(sets[0], ['width', 300]);
+      assert.equal(sets[1][0], 'updated');
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('setColor writes fillColor/strokeColor through the same direct-Y path', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: { st1: { type: 'sticker', position: { x: 0, y: 0 } } },
+    });
+    try {
+      const result = await setColor('board-1', 'st1', { fillColor: 'blue6' });
+      assert.equal(result.ok, true);
+      assert.equal(result.schema, 'yKeyValues');
+      assert.equal(fake.transacts.length, 1);
+      assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+      const sets = fake.kvRecs.get('st1').sets;
+      assert.deepEqual(sets[0], ['fillColor', { color: 'blue6', opacity: 1 }]);
+      assert.equal(sets[1][0], 'updated');
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('moving a nonexistent object fails with "object not found" instead of silently persisting nothing', async () => {
+    const fake = installPatchSession({ schema: 'new', objects: {} });
+    try {
+      await assert.rejects(
+        () => moveObject('board-1', 'ghost', { x: 1, y: 1 }),
+        /object not found/
+      );
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('sync-wait: forces the WS push after the write, polls for the ack, and stops as soon as it arrives', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: { st1: { type: 'sticker', position: { x: 0, y: 0 } } },
+      unsyncedQueue: [true, false], // first poll still unsynced, then acked
+    });
+    try {
+      const result = await moveObject('board-1', 'st1', { x: 7, y: 7 });
+      assert.equal(result.ok, true);
+      const writeIdx = fake.exprs.findIndex((e) => e.includes('applyDirectPatches'));
+      assert.ok(writeIdx >= 0, 'write eval must have run');
+      const after = fake.exprs.slice(writeIdx + 1);
+      assert.ok(after.some((e) => e.includes('forceSync')), 'must force the WS push right after the write');
+      assert.ok(after.some((e) => e.includes('hasUnsyncedChanges$')), 'must poll for the server ack');
+      // acked on the 2nd poll → exactly one flush cycle, no fallback
+      assert.equal(after.filter((e) => e.includes('forceSync')).length, 1);
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('sync-wait timeout: falls back to one more flush and proceeds — never hangs (bounded wait)', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: { st1: { type: 'sticker', position: { x: 0, y: 0 } } },
+      unsyncedDefault: true, // every poll answers "still unsynced"
+    });
+    try {
+      const started = Date.now();
+      const result = await moveObject('board-1', 'st1', { x: 7, y: 7 });
+      const elapsed = Date.now() - started;
+      assert.equal(result.ok, true, 'the tool must proceed even when the ack never arrives');
+      assert.ok(elapsed < 10_000, `sync wait must be bounded (awaitSynced 5s cap), took ${elapsed}ms`);
+      const writeIdx = fake.exprs.findIndex((e) => e.includes('applyDirectPatches'));
+      const after = fake.exprs.slice(writeIdx + 1);
+      // initial flush + the fallback flush after the failed wait
+      assert.equal(after.filter((e) => e.includes('forceSync')).length, 2, 'fallback flush must run after timeout');
+      assert.ok(after.some((e) => e.includes('hasUnsyncedChanges$')), 'ack poll must have run before giving up');
+    } finally {
+      fake.restore();
     }
   });
 });

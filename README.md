@@ -29,7 +29,7 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 | `holst_add_shape` | shape | A shape with text: square, ellipse, roundedRectangle, basic-star, etc. |
 | `holst_add_simple_text` | simple-text | A plain text label without a background |
 | `holst_add_arrow` | arrow | An arrow between points or objects |
-| `holst_add_frame` | frame | A large labeled container, placed under the content |
+| `holst_add_frame` | frame | A large labeled container, placed under the content. Objects with `parentId` set to the frame's id belong to it and move together with it |
 | `holst_add_stamp` | stamp | An emoji / stamp, 60x60 |
 
 > **Bulk creation:** to place 5+ objects, call `holst_add_objects` once
@@ -38,11 +38,16 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 > endpoint at another item with `{ "ref": <index> }` (or at an existing object with
 > `{ "objectId": ... }`) — anchors land on the object border automatically.
 
+> **Frames:** `add_sticker`, `add_shape`, `add_simple_text`, `add_arrow`, `add_stamp`
+> and every `add_objects` item accept an optional `parentId` — the id of an existing
+> frame (or `{ "ref": <index> }` for an earlier item of the same batch). The object
+> belongs to that frame and moves together with it when the frame is dragged.
+
 ### Editing
 | Tool | Description |
 |---|---|
 | `holst_update_text` | Overwrite text in a sticker / shape / simple-text |
-| `holst_move_object` | Move an object |
+| `holst_move_object` | Move an object. Moving a frame also moves the objects inside it (same delta) |
 | `holst_resize_object` | Resize a shape/sticker |
 | `holst_set_color` | Set fillColor / strokeColor |
 | `holst_delete_object` | Delete an object |
@@ -50,9 +55,11 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 
 Write tools send mutations immediately but **do not wait for sync confirmation**. Some of them
 call `flushNow()` (flush throttled updates + force WS sync, without polling) before returning:
-`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. The remaining write tools
-(`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`,
-`delete_object`) send the mutation via `backendService`/Yjs and return without any
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. `move_object`, `resize_object`
+and `set_color` write directly into the Yjs structures and **wait for the server ack** (up to 5s,
+with a fallback flush — they never hang): a direct-Y write must be confirmed before the browser
+context is released, otherwise the pending sync can be dropped. The remaining write tools
+(`add_arrow`, `add_frame`, `add_stamp`, `delete_object`) return without any
 flush — for these, calling `holst_flush_board` after a series of calls is **mandatory**, otherwise
 throttled updates may never reach the server at all.
 
@@ -180,9 +187,11 @@ Yjs automatically syncs changes via the Holst WebSocket provider and merges conc
 Write tools do not wait for sync confirmation — this gives ~8× speedup on bulk writes
 (27 objects → ~4s instead of 30–40s). Inside `src/holst.js`, synchronization is split into two functions:
 
-- `flushNow(session)` — flush throttled updates + `forceSync()`, without polling. Called only by the write tools
-  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`. The remaining write tools
-  (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object`)
+- `flushNow(session)` — flush throttled updates + `forceSync()`, without polling. Called by the write tools
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, and (followed by a server-ack wait) by
+  `move_object`, `resize_object`, `set_color` — their direct-Y writes (`transact` with origin
+  `WITHOUT_HISTORY`) must reach the server before the browser context is released. The remaining write tools
+  (`add_arrow`, `add_frame`, `add_stamp`, `delete_object`)
   do not call `flushNow` — for them, a flush is only performed by an explicit call to `holst_flush_board`.
 - `awaitSynced(session)` — poll `hasUnsyncedChanges$` until it's `false` (or a 5s timeout).
 - `flushBoard(boardId)` — exported wrapper: `getBoardSession` → `flushNow` → `awaitSynced` → release.
@@ -227,11 +236,15 @@ Returns:
   "x": 100,
   "y": 200,
   "width": 192,
-  "height": 192
+  "height": 192,
+  "parentId": "<frame id, optional>"
 }
 ```
 
 Returns `{ ok: true, id, documentId }`.
+
+Optional `parentId` — the id of an existing frame: the sticker belongs to that frame
+and moves together with it when the frame is dragged.
 
 ### `holst_add_objects`
 Bulk creation of objects in a single round-trip. ~10-20x faster than N separate
@@ -259,6 +272,9 @@ Each `items` element:
 - `x`, `y` (required) — absolute coordinates on the canvas
 - `width`, `height` (optional, default 192) — size
 - `text` (optional) — text for text-bearing objects (sticker/shape/simple-text)
+- `parentId` (optional) — parent frame: a frame id (string) or `{ "ref": <index into items> }`
+  referencing an earlier item of the same batch (e.g. a frame created just above). The object
+  belongs to the frame and moves together with it.
 - `extraFields` (optional) — type-specific fields: `shapeType`, `fillColor`, `strokeColor`,
   `strokeWidth`, `fixedSize` for shape; `labelText`, `fillColor` for frame; `arrowType`,
   `start`, `end` for arrow, etc.
@@ -335,7 +351,7 @@ the board or ending the session. Safe to call with no pending changes.
 
 ## Caveats
 
-- **Write tools do not wait for sync (with Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` return after `flushNow` (mutations sent, no confirmation). `add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object` don't even call `flushNow` — throttled updates will only be sent on an explicit `holst_flush_board`. After a series of write calls, call `holst_flush_board` once before reading or finishing. A read immediately after a write without a flush may return stale data (if a `reloadFromServer` occurred).
+- **Write tools do not wait for sync (with Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` return after `flushNow` (mutations sent, no confirmation). `move_object`, `resize_object`, `set_color` additionally wait for the server ack (up to 5s) — their direct-Y writes would otherwise risk being dropped on context teardown. `add_arrow`, `add_frame`, `add_stamp`, `delete_object` don't even call `flushNow` — throttled updates will only be sent on an explicit `holst_flush_board`. After a series of write calls, call `holst_flush_board` once before reading or finishing. A read immediately after a write without a flush may return stale data (if a `reloadFromServer` occurred).
 - **The Holst schema may change.** If the share keys (`documents`, `objects`), Yjs types, or window globals (`window.ds`, `window.Yjs`) change, `src/holst.js` needs to be updated.
 - **The Bearer token is rotated on logout.** If the user logs out, the MCP server will open Chromium and prompt them to log in again.
 - **A single Chromium profile cannot be opened in parallel.** The MCP server serializes access to `HOLST_BROWSER_USER_DATA_DIR` to avoid `SingletonLock`.

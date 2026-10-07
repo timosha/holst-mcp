@@ -1,6 +1,6 @@
 {
   "name": "holst-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "MCP server for Holst.so — reads and writes to Holst whiteboards via a persistent Chromium session",
   "type": "module",
   "main": "src/server.js",

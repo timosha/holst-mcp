@@ -28,6 +28,7 @@ const boardCache = createBoardCache();
  *   objs.add(fields, id)     — create a new object with the given fields and id
  *   objs.update(id, partial) — update fields on an existing object (immediate, no throttle)
  *   objs.remove(id)          — delete an object by id
+ *   objs.list()              — [{ id, state }] for every object on the board
  *   objs.getDocId(objectId)  — get the documentId field of an object
  *   objs.getGeometry(ids)    — { [id]: {x,y,width,height} | null } for the given ids
  */
@@ -52,9 +53,22 @@ const OBJECTS_HELPER = `
         }
         return m;
       },
+      list() {
+        const out = [];
+        for (const { id, state } of backend.getCurrentState()) {
+          out.push({ id, state: state || {} });
+        }
+        return out;
+      },
       add(fields, id) {
         backend.add(fields, false, id);
       },
+      // NOTE: backendService.update()'s 2nd argument is a history flag /
+      // throttle key, NOT a content payload — field writes through it silently
+      // persist nothing (content is read from the app's internal state model,
+      // which MCP never touches, so the diff is always empty). Content updates
+      // must go through the direct-Y path in PATCH_HELPER instead; this
+      // accessor is only kept for updateText's "updated"-timestamp touch.
       update(id, partial) {
         backend.update(id, partial, false, true);
       },
@@ -87,6 +101,86 @@ const OBJECTS_HELPER = `
         return out;
       },
     };
+  }
+`;
+
+/**
+ * Snippet injected into the write evaluations of moveObject / resizeObject /
+ * setColor.
+ *
+ * WHY NOT backendService.update(id, fields): its 2nd argument is a history
+ * flag / throttle key, not a content payload — the fields are silently
+ * dropped on BOTH board schemas (the persisted diff is computed from the
+ * app's internal state model, which MCP never touches, so it is always
+ * empty). add/remove work because they take explicit args.
+ *
+ * applyDirectPatches(updates) instead writes each field straight into the
+ * Yjs structures, schema-aware:
+ *   - NEW schema — backendService HAS a `yKeyValues` map (kv facade over the
+ *     entry Y.Array {key, val}): `facade.set(key, value)` deletes the old kv
+ *     pair and pushes the new one.
+ *   - OLD schema — backendService HAS `yThrottleBackend`; objects are fields
+ *     of `yThrottleBackend.backend.objectsMap` (Y.Map of field Y.Maps):
+ *     `entryMap.set(key, value)`.
+ *
+ * All writes happen inside ONE yDoc.transact with origin 'WITHOUT_HISTORY':
+ * the WS provider only enqueues origin'ed transacts, and WITHOUT_HISTORY
+ * additionally keeps the change out of the app's undo history. An `updated:
+ * { a: 0, t }` timestamp is written alongside every patch automatically.
+ *
+ * NOTE: never route this through yThrottleBackend.backend.update() — its
+ * diff is destructive (missing keys get wiped).
+ *
+ * updates: [{ id, patch: { field: value } }]
+ * Returns { ok, schema, applied: [{ id, fields }], missing: [id] }.
+ */
+const PATCH_HELPER = `
+  function applyDirectPatches(updates) {
+    const ds = window.ds;
+    const bs = ds && ds.backendService;
+    const yp = ds && ds.yPersistence;
+    if (!yp || !yp.yDoc) throw new Error('applyDirectPatches: window.ds.yPersistence.yDoc is not available');
+    const applied = [];
+    const missing = [];
+    const writeEntry = (entry, patch, t) => {
+      const fields = [];
+      for (const k of Object.keys(patch)) {
+        entry.set(k, patch[k]);
+        fields.push(k);
+      }
+      entry.set('updated', { a: 0, t });
+      fields.push('updated');
+      return fields;
+    };
+    let schema;
+    if (typeof (bs && bs.yKeyValues && bs.yKeyValues.get) === 'function') {
+      schema = 'yKeyValues';
+      yp.yDoc.transact(() => {
+        const t = Date.now();
+        for (const u of updates) {
+          const e = bs.yKeyValues.get(u.id);
+          if (!e) { missing.push(u.id); continue; }
+          applied.push({ id: u.id, fields: writeEntry(e, u.patch, t) });
+        }
+      }, 'WITHOUT_HISTORY');
+    } else if (
+      bs && bs.yThrottleBackend && bs.yThrottleBackend.backend &&
+      typeof (bs.yThrottleBackend.backend.objectsMap && bs.yThrottleBackend.backend.objectsMap.get) === 'function'
+    ) {
+      schema = 'objectsMap';
+      const objectsMap = bs.yThrottleBackend.backend.objectsMap;
+      yp.yDoc.transact(() => {
+        const t = Date.now();
+        for (const u of updates) {
+          const o = objectsMap.get(u.id);
+          if (!o) { missing.push(u.id); continue; }
+          applied.push({ id: u.id, fields: writeEntry(o, u.patch, t) });
+        }
+      }, 'WITHOUT_HISTORY');
+    } else {
+      throw new Error('applyDirectPatches: unsupported board schema (backendService has neither yKeyValues nor yThrottleBackend.backend.objectsMap)');
+    }
+    return { ok: missing.length === 0, schema, applied, missing };
   }
 `;
 
@@ -187,6 +281,32 @@ async function awaitSynced(session) {
 async function waitForYjsSync(session) {
   await flushNow(session);
   return awaitSynced(session);
+}
+
+/**
+ * Sync-wait for the direct-Y patch writes (moveObject / resizeObject /
+ * setColor).
+ *
+ * These writes bypass backendService throttles entirely (a single transact
+ * with origin 'WITHOUT_HISTORY'), so immediately after the write we force the
+ * WS provider to push (flushNow) and then poll for the server ack via
+ * awaitSynced (same hasUnsyncedChanges$ signals, 5s cap). If the ack never
+ * arrives, we fall back to one more flush and proceed anyway — a write tool
+ * must never hang on sync.
+ *
+ * The page MUST stay alive through this cycle: releasing the browser context
+ * before the server ack drops the still-pending update (observed in live
+ * probes). That is why callers run this before their finally-free
+ * session.release().
+ *
+ * @returns {boolean} true when the server ack arrived within the timeout
+ */
+async function awaitPatchSynced(session) {
+  await flushNow(session);
+  if (await awaitSynced(session)) return true;
+  // Fallback: force one more push, then give up waiting (never hang).
+  await flushNow(session);
+  return false;
 }
 
 /**
@@ -389,7 +509,7 @@ export async function searchBoardText(boardId, query) {
  * The sticker text content is stored in a separate "document" (Y.Map keyed by docId).
  * Coordinates are absolute board coords; default size 192x192.
  */
-export async function addSticker(boardId, { text, x, y, width = 192, height = 192, color = 'yellow' }) {
+export async function addSticker(boardId, { text, x, y, width = 192, height = 192, color = 'yellow', parentId = null }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -411,7 +531,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: null,
+            parentId: ${JSON.stringify(parentId || null)},
           };
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
@@ -479,11 +599,13 @@ const RESERVED_FIELDS = new Set([
  * Non-reserved fields (fillColor, shapeType, labelText, strokeColor, start,
  * end, arrowType, data, ...) pass through.
  *
- * @param {object} item   — { type, x, y, width?, height?, text?, extraFields? }
+ * @param {object} item   — { type, x, y, width?, height?, text?, parentId?, extraFields? }
  * @param {number} zIndex — the zIndex to assign (caller computes baseZ + i)
+ * @param {string|null} [parentId] — parent frame id; addObjects resolves the
+ *   batch `{ ref: N }` form to an id before calling
  * @returns {{ fields: object, docId: string|null, text: string|null }}
  */
-export function buildObjectFields(item, zIndex) {
+export function buildObjectFields(item, zIndex, parentId = null) {
   if (!item || typeof item !== 'object') {
     throw new Error(`buildObjectFields: item must be an object, got ${typeof item}`);
   }
@@ -575,7 +697,7 @@ export function buildObjectFields(item, zIndex) {
     zIndex,
     created: { a: 0, t: Date.now() },
     updated: null,
-    parentId: null,
+    parentId: parentId ?? null,
   };
 
   // Sticker default: textScale (preserve caller override from safeExtra)
@@ -725,6 +847,7 @@ function normalizeArrowEndpoint(ep) {
  *     type: 'sticker' | 'shape' | 'simple-text' | 'arrow' | 'frame' | 'stamp',
  *     x, y, width?, height?,
  *     text?: string,                 // for text-bearing objects
+ *     parentId?: string | { ref },   // parent frame: id, or ref to an earlier item of this batch
  *     extraFields?: { ... }          // type-specific fields (shapeType, fillColor, etc.)
  *   }
  *
@@ -784,6 +907,27 @@ export async function addObjects(boardId, items) {
     }
   }
 
+  // Resolve `{ ref }` parentIds to batch-item ids (same mechanism as arrow
+  // endpoints). Throws before any page eval on an invalid ref.
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const p = it.parentId;
+    if (p == null) continue;
+    if (typeof p === 'object') {
+      const idx = p.ref;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) {
+        throw new Error(
+          `addObjects: parentId.ref must be an integer index into items (0..${items.length - 1}), got ${JSON.stringify(idx)}`
+        );
+      }
+      it.parentId = items[idx].id;
+    } else if (typeof p !== 'string') {
+      throw new Error(
+        `addObjects: parentId must be a string (frame id) or { ref: <index into items> }, got ${JSON.stringify(p)}`
+      );
+    }
+  }
+
   // Spec rects for this batch (arrows excluded; simple-text has no predictable
   // size without explicit width/height, so it stays unanchored → center + warning).
   const DEFAULT_SIZE = {
@@ -837,7 +981,7 @@ export async function addObjects(boardId, items) {
     // it page-side. We pass the pre-built fields (minus zIndex/created, which
     // are page-side concerns) as a JSON payload.
     const built = items.map((it, i) => {
-      const { fields, text } = buildObjectFields(it, 0); // zIndex placeholder
+      const { fields, text } = buildObjectFields(it, 0, it.parentId ?? null); // zIndex placeholder
       return { index: i, id: it.id, fields, text };
     });
     // Step 1: ONE evaluate to create ALL objects.
@@ -985,6 +1129,7 @@ export async function addShape(boardId, {
   strokeColor = 'gray12',
   strokeWidth = 2,
   fixedSize = true,
+  parentId = null,
 }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
@@ -1011,7 +1156,7 @@ export async function addShape(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: null,
+            parentId: ${JSON.stringify(parentId || null)},
           };
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
@@ -1032,7 +1177,7 @@ export async function addShape(boardId, {
 /**
  * Add a simple-text label (typed via T in UI). Sized automatically by content.
  */
-export async function addSimpleText(boardId, { text, x, y }) {
+export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -1051,7 +1196,7 @@ export async function addSimpleText(boardId, { text, x, y }) {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: null,
+            parentId: ${JSON.stringify(parentId || null)},
           };
           objs.add(fields, newId);
           return { ok: true, id: newId, documentId: newDocId };
@@ -1081,6 +1226,7 @@ export async function addArrow(boardId, {
   end,
   arrowType = 'elbow',  // 'elbow' | 'straight' | 'curved'
   strokeColor = 'gray10',
+  parentId = null,
 }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
@@ -1122,7 +1268,7 @@ export async function addArrow(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: null,
+            parentId: ${JSON.stringify(parentId || null)},
           };
           objs.add(fields, newId);
           return { ok: true, id: newId };
@@ -1137,26 +1283,91 @@ export async function addArrow(boardId, {
 }
 
 /**
- * Move an existing object to new coordinates.
+ * Move an existing object to new coordinates. Moving a frame also moves its
+ * direct children (objects with parentId === frame id) by the same delta —
+ * the Holst app does the same when a frame is dragged; child coordinates
+ * stay absolute.
+ *
+ * Persistence goes through the schema-aware direct-Y path (PATCH_HELPER):
+ * frame + children are written by ONE transact with origin 'WITHOUT_HISTORY'
+ * (backendService.update() would silently drop the fields). Before the
+ * browser context is released, the write waits for the server ack (5s cap,
+ * fallback flush — never hangs), because a direct-Y write that hasn't been
+ * acked is dropped when the page goes away.
  */
 export async function moveObject(boardId, objectId, { x, y }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
-    const result = await session.evaluate(
+    // Step 1: look up the target and, for frames, its direct children.
+    const target = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
         try {
           const objs = getObjectsAccessor();
-          objs.update(${JSON.stringify(objectId)}, {
+          const targetId = ${JSON.stringify(objectId)};
+          const all = objs.list();
+          const self = all.find((o) => o.id === targetId);
+          const children = [];
+          if (self && self.state.type === 'frame') {
+            for (const o of all) {
+              if (o.id !== targetId && o.state.parentId === targetId) children.push(o);
+            }
+          }
+          return {
+            ok: true,
+            type: self ? self.state.type || null : null,
+            position: self ? self.state.position || null : null,
+            children: children.map((o) => ({ id: o.id, position: o.state.position || null })),
+          };
+        } catch (e) { return { __error: String(e), stack: e.stack }; }
+      })()`
+    );
+    if (target?.__error) throw new Error(target.__error + (target.stack ? '\n' + target.stack : ''));
+
+    // Step 2: compute the write set — the object itself plus, for a frame,
+    // every direct child shifted by the frame's delta.
+    const updates = [{ id: objectId, position: { x: Number(x), y: Number(y) } }];
+    if (target && target.type === 'frame' && target.position) {
+      const dx = Number(x) - target.position.x;
+      const dy = Number(y) - target.position.y;
+      for (const c of target.children || []) {
+        const p = c.position;
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+        updates.push({ id: c.id, position: { x: p.x + dx, y: p.y + dy } });
+      }
+    }
+
+    // Step 3: apply all updates in ONE direct-Y transact. backendService.update()
+    // cannot be used here: its 2nd argument is a history flag / throttle key,
+    // not content — field writes through it silently persist nothing on both
+    // board schemas. See PATCH_HELPER for the schema-aware paths.
+    const result = await session.evaluate(
+      `(() => {
+        ${PATCH_HELPER}
+        try {
+          const updates = ${JSON.stringify(updates)};
+          const patches = updates.map((u) => ({ id: u.id, patch: { position: u.position } }));
+          const r = applyDirectPatches(patches);
+          if (r.missing.includes(${JSON.stringify(objectId)})) {
+            return { __error: 'object not found: ' + ${JSON.stringify(objectId)} };
+          }
+          return {
+            ok: true,
+            id: ${JSON.stringify(objectId)},
             position: { x: ${Number(x)}, y: ${Number(y)} },
-            updated: { a: 0, t: Date.now() },
-          });
-          return { ok: true, id: ${JSON.stringify(objectId)}, position: { x: ${Number(x)}, y: ${Number(y)} } };
+            movedChildren: ${updates.length - 1},
+            schema: r.schema,
+            appliedCount: r.applied.length,
+          };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    // Wait for the server ack before the session can be released — an
+    // unacked direct-Y write is dropped on context teardown. Skipped when
+    // nothing was applied (nothing to sync).
+    if (result?.appliedCount > 0) await awaitPatchSynced(session);
     return result;
   } finally {
     await session.release();
@@ -1165,26 +1376,31 @@ export async function moveObject(boardId, objectId, { x, y }) {
 
 /**
  * Set fill / stroke color on an object that supports it (shape, sticker, arrow).
+ *
+ * Persistence goes through the schema-aware direct-Y path (PATCH_HELPER) and
+ * waits for the server ack before the context is released — backendService
+ * .update() would silently drop the fields (see PATCH_HELPER for the RCA).
  */
 export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Build the patch in Node; the page only writes it via direct Y.
+    const patch = {};
+    if (fillColor) patch.fillColor = { color: fillColor, opacity: 1 };
+    if (strokeColor) patch.strokeColor = { color: strokeColor, opacity: 1 };
     const result = await session.evaluate(
       `(() => {
-        ${OBJECTS_HELPER}
+        ${PATCH_HELPER}
         try {
-          const objs = getObjectsAccessor();
-          const update = {};
-          ${fillColor ? `update.fillColor = { color: ${JSON.stringify(fillColor)}, opacity: 1 };` : ''}
-          ${strokeColor ? `update.strokeColor = { color: ${JSON.stringify(strokeColor)}, opacity: 1 };` : ''}
-          update.updated = { a: 0, t: Date.now() };
-          objs.update(${JSON.stringify(objectId)}, update);
-          return { ok: true, id: ${JSON.stringify(objectId)} };
+          const r = applyDirectPatches([{ id: ${JSON.stringify(objectId)}, patch: ${JSON.stringify(patch)} }]);
+          if (r.missing.length) return { __error: 'object not found: ' + r.missing[0] };
+          return { ok: true, id: ${JSON.stringify(objectId)}, schema: r.schema, appliedCount: r.applied.length };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    if (result?.appliedCount > 0) await awaitPatchSynced(session);
     return result;
   } finally {
     await session.release();
@@ -1193,7 +1409,9 @@ export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
 
 /**
  * Add a frame — a large container with a labelText (NOT a Y.Text document, just a field).
- * Frames are typically used to group content visually.
+ * Frames are typically used to group content visually. Objects whose parentId
+ * is this frame's id belong to it and move together with it (moveObject on a
+ * frame shifts them by the same delta).
  */
 export async function addFrame(boardId, {
   labelText = 'Frame',
@@ -1248,6 +1466,7 @@ export async function addStamp(boardId, {
   width = 60,
   height = 60,
   stampType = 'textStamp',
+  parentId = null,
 }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
@@ -1267,7 +1486,7 @@ export async function addStamp(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: null,
+            parentId: ${JSON.stringify(parentId || null)},
           };
           objs.add(fields, newId);
           return { ok: true, id: newId };
@@ -1283,26 +1502,31 @@ export async function addStamp(boardId, {
 
 /**
  * Resize an object (shape / sticker).
+ *
+ * Persistence goes through the schema-aware direct-Y path (PATCH_HELPER) and
+ * waits for the server ack before the context is released — backendService
+ * .update() would silently drop the fields (see PATCH_HELPER for the RCA).
  */
 export async function resizeObject(boardId, objectId, { width, height }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
+    // Build the patch in Node; the page only writes it via direct Y.
+    const patch = {};
+    if (width) patch.width = Number(width);
+    if (height) patch.height = Number(height);
     const result = await session.evaluate(
       `(() => {
-        ${OBJECTS_HELPER}
+        ${PATCH_HELPER}
         try {
-          const objs = getObjectsAccessor();
-          const update = {};
-          ${width ? `update.width = ${Number(width)};` : ''}
-          ${height ? `update.height = ${Number(height)};` : ''}
-          update.updated = { a: 0, t: Date.now() };
-          objs.update(${JSON.stringify(objectId)}, update);
-          return { ok: true, id: ${JSON.stringify(objectId)} };
+          const r = applyDirectPatches([{ id: ${JSON.stringify(objectId)}, patch: ${JSON.stringify(patch)} }]);
+          if (r.missing.length) return { __error: 'object not found: ' + r.missing[0] };
+          return { ok: true, id: ${JSON.stringify(objectId)}, schema: r.schema, appliedCount: r.applied.length };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    if (result?.appliedCount > 0) await awaitPatchSynced(session);
     return result;
   } finally {
     await session.release();

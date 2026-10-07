@@ -29,7 +29,7 @@ MCP-сервер для работы с досками Holst.so через Claud
 | `holst_add_shape` | shape | Фигура с текстом: square, ellipse, roundedRectangle, basic-star и т.п. |
 | `holst_add_simple_text` | simple-text | Простой текстовый лейбл без фона |
 | `holst_add_arrow` | arrow | Стрелка между точками или объектами |
-| `holst_add_frame` | frame | Большой контейнер с подписью, садится под контент |
+| `holst_add_frame` | frame | Большой контейнер с подписью, садится под контент. Объекты с `parentId` = id фрейма принадлежат ему и двигаются вместе с ним |
 | `holst_add_stamp` | stamp | Эмодзи / штамп 60x60 |
 
 > **Bulk-создание:** для размещения 5+ объектов вызови `holst_add_objects` один раз
@@ -38,11 +38,16 @@ MCP-сервер для работы с досками Holst.so через Claud
 > стрелки ссылкой на другой элемент `{ "ref": <индекс> }` (или на существующий объект
 > `{ "objectId": ... }`) — якоря автоматически встанут на границу объекта.
 
+> **Фреймы:** `add_sticker`, `add_shape`, `add_simple_text`, `add_arrow`, `add_stamp`
+> и каждый элемент `add_objects` принимают опциональный `parentId` — id существующего
+> фрейма (или `{ "ref": <индекс> }` — ссылка на более ранний элемент той же партии).
+> Объект попадёт во фрейм и будет двигаться вместе с ним при перетаскивании.
+
 ### Редактирование
 | Тулза | Описание |
 |---|---|
 | `holst_update_text` | Перезаписать текст в стикере / shape / simple-text |
-| `holst_move_object` | Переместить объект |
+| `holst_move_object` | Переместить объект. Перемещение фрейма также сдвигает вложенные в него объекты (на тот же вектор) |
 | `holst_resize_object` | Изменить размер для shape/sticker |
 | `holst_set_color` | Установить fillColor / strokeColor |
 | `holst_delete_object` | Удалить объект |
@@ -50,9 +55,11 @@ MCP-сервер для работы с досками Holst.so через Claud
 
 Write-тулзы отправляют мутации сразу, но **не ждут подтверждения синхронизации**. Часть из них
 вызывает `flushNow()` (flush throttled updates + force WS sync, без poll) перед возвратом:
-`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
-(`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`,
-`delete_object`) отправляют мутацию через `backendService`/Yjs и возвращаются без какого-либо
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. `move_object`, `resize_object`
+и `set_color` пишут напрямую в Yjs-структуры и **ждут подтверждения от сервера** (до 5с,
+с fallback-flush — не зависают): direct-Y запись нужно подтвердить до освобождения контекста
+браузера, иначе pending-sync может быть потерян. Остальные write-тулзы
+(`add_arrow`, `add_frame`, `add_stamp`, `delete_object`) возвращаются без какого-либо
 flush — для них `holst_flush_board` после серии вызовов **обязателен**, иначе throttled-обновления
 могут не уйти на сервер вовсе.
 
@@ -180,9 +187,11 @@ Yjs автоматически синкает изменения через WebS
 Write-тулзы не ждут подтверждения синхронизации — это даёт ~8× ускорение на bulk-записях
 (27 объектов → ~4s вместо 30–40s). Внутри `src/holst.js` синхронизация разрезана на две функции:
 
-- `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается только write-тулзами
-  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`. Остальные write-тулзы
-  (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object`)
+- `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается write-тулзами
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, а (с последующим ожиданием ack от сервера) —
+  `move_object`, `resize_object`, `set_color`: их direct-Y записи (`transact` с origin
+  `WITHOUT_HISTORY`) должны дойти до сервера до освобождения контекста браузера. Остальные write-тулзы
+  (`add_arrow`, `add_frame`, `add_stamp`, `delete_object`)
   не вызывают `flushNow` — для них flush выполняется только при явном вызове `holst_flush_board`.
 - `awaitSynced(session)` — poll `hasUnsyncedChanges$` пока не `false` (или 5s timeout).
 - `flushBoard(boardId)` — экспортируемая обёртка: `getBoardSession` → `flushNow` → `awaitSynced` → release.
@@ -227,11 +236,15 @@ Holst использует Bearer-токен в `Authorization` header. Токе
   "x": 100,
   "y": 200,
   "width": 192,
-  "height": 192
+  "height": 192,
+  "parentId": "<id фрейма, опционально>"
 }
 ```
 
 Возвращает `{ ok: true, id, documentId }`.
+
+Опциональный `parentId` — id существующего фрейма: стикер попадёт в этот фрейм
+и будет двигаться вместе с ним при перетаскивании.
 
 ### `holst_add_objects`
 Массовое создание объектов за один round-trip. ~10-20x быстрее, чем N отдельных
@@ -259,6 +272,9 @@ Holst использует Bearer-токен в `Authorization` header. Токе
 - `x`, `y` (обяз.) — абсолютные координаты на холсте
 - `width`, `height` (опц., по умолч. 192) — размер
 - `text` (опц.) — текст для text-bearing объектов (sticker/shape/simple-text)
+- `parentId` (опц.) — родительский фрейм: id фрейма (строка) или `{ "ref": <индекс в items> }` —
+  ссылка на более ранний элемент той же партии (напр. созданный выше фрейм). Объект
+  принадлежит фрейму и двигается вместе с ним.
 - `extraFields` (опц.) — тип-специфичные поля: `shapeType`, `fillColor`, `strokeColor`,
   `strokeWidth`, `fixedSize` для shape; `labelText`, `fillColor` для frame; `arrowType`,
   `start`, `end` для arrow и т.п.
@@ -335,7 +351,7 @@ Y.Text из строки и заменяет старый документ), н�
 
 ## Подводные камни
 
-- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` возвращаются после `flushNow` (мутации отправлены, без подтверждения). `add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `delete_object` не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
+- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` возвращаются после `flushNow` (мутации отправлены, без подтверждения). `move_object`, `resize_object`, `set_color` дополнительно ждут подтверждения от сервера (до 5с) — их direct-Y записи иначе могут быть потеряны при освобождении контекста. `add_arrow`, `add_frame`, `add_stamp`, `delete_object` не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
 - **Схема Holst может измениться.** Если изменятся share-ключи (`documents`, `objects`), Yjs-типы или window-глобалы (`window.ds`, `window.Yjs`), нужно править `src/holst.js`.
 - **Bearer-токен ротируется при логауте.** Если пользователь разлогинился, MCP откроет Chromium и попросит снова войти.
 - **Один профиль Chromium нельзя открыть параллельно.** MCP сериализует доступ к `HOLST_BROWSER_USER_DATA_DIR`, чтобы не ловить `SingletonLock`.

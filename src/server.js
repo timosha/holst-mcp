@@ -106,6 +106,10 @@ const TOOLS = [
         y: { type: 'number', description: 'Y-координата на холсте' },
         width: { type: 'number', default: 192 },
         height: { type: 'number', default: 192 },
+        parentId: {
+          type: 'string',
+          description: 'Parent frame id: объект будет принадлежать этому фрейму и двигаться вместе с ним.',
+        },
       },
       required: ['boardId', 'text', 'x', 'y'],
       additionalProperties: false,
@@ -144,6 +148,21 @@ const TOOLS = [
               text: {
                 type: 'string',
                 description: 'Текст (для sticker/shape/simple-text). Опусти для arrow/frame/stamp.',
+              },
+              parentId: {
+                oneOf: [
+                  { type: 'string' },
+                  {
+                    type: 'object',
+                    properties: { ref: { type: 'integer', description: 'Индекс элемента этой же партии' } },
+                    required: ['ref'],
+                    additionalProperties: false,
+                  },
+                ],
+                description:
+                  'Parent frame id: объект будет принадлежать фрейму и двигаться вместе с ним. ' +
+                  'Форматы: строка (UUID существующего фрейма) или { ref: <индекс items> } — id объекта, ' +
+                  'созданного из более раннего элемента этой же партии (напр. фрейма).',
               },
               extraFields: {
                 type: 'object',
@@ -210,6 +229,10 @@ const TOOLS = [
         strokeColor: { type: 'string', default: 'gray12' },
         strokeWidth: { type: 'number', default: 2 },
         fixedSize: { type: 'boolean', default: true },
+        parentId: {
+          type: 'string',
+          description: 'Parent frame id: объект будет принадлежать этому фрейму и двигаться вместе с ним.',
+        },
       },
       required: ['boardId', 'x', 'y'],
       additionalProperties: false,
@@ -225,6 +248,10 @@ const TOOLS = [
         text: { type: 'string' },
         x: { type: 'number' },
         y: { type: 'number' },
+        parentId: {
+          type: 'string',
+          description: 'Parent frame id: объект будет принадлежать этому фрейму и двигаться вместе с ним.',
+        },
       },
       required: ['boardId', 'text', 'x', 'y'],
       additionalProperties: false,
@@ -260,6 +287,10 @@ const TOOLS = [
           description: 'elbow, straight, curved',
         },
         strokeColor: { type: 'string', default: 'gray10' },
+        parentId: {
+          type: 'string',
+          description: 'Parent frame id: объект будет принадлежать этому фрейму и двигаться вместе с ним.',
+        },
       },
       required: ['boardId', 'start', 'end'],
       additionalProperties: false,
@@ -267,7 +298,9 @@ const TOOLS = [
   },
   {
     name: 'holst_move_object',
-    description: 'Переместить объект на новые координаты. Работает для любого типа.',
+    description:
+      'Переместить объект на новые координаты. Работает для любого типа. ' +
+      'Перемещение фрейма также сдвигает все вложенные в него объекты (parentId = id фрейма) на тот же вектор.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -328,6 +361,10 @@ const TOOLS = [
         width: { type: 'number', default: 60 },
         height: { type: 'number', default: 60 },
         stampType: { type: 'string', default: 'textStamp' },
+        parentId: {
+          type: 'string',
+          description: 'Parent frame id: объект будет принадлежать этому фрейму и двигаться вместе с ним.',
+        },
       },
       required: ['boardId', 'text', 'x', 'y'],
       additionalProperties: false,
