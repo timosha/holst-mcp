@@ -30,7 +30,9 @@ const boardCache = createBoardCache();
  *   objs.remove(id)          — delete an object by id
  *   objs.list()              — [{ id, state }] for every object on the board
  *   objs.getDocId(objectId)  — get the documentId field of an object
- *   objs.getGeometry(ids)    — { [id]: {x,y,width,height} | null } for the given ids
+ *   objs.getGeometry(ids)    — { [id]: {x,y,width,height,parentId,type} | null }
+ *                              for the given ids (parentId/type power the
+ *                              arrow auto-parent rule; rect powers anchoring)
  */
 const OBJECTS_HELPER = `
   function getObjectsAccessor() {
@@ -93,7 +95,14 @@ const OBJECTS_HELPER = `
             Number.isFinite(p.x) && Number.isFinite(p.y) &&
             Number.isFinite(s.width) && Number.isFinite(s.height)
           ) {
-            out[id] = { x: p.x, y: p.y, width: s.width, height: s.height };
+            out[id] = {
+              x: p.x,
+              y: p.y,
+              width: s.width,
+              height: s.height,
+              parentId: s.parentId != null ? s.parentId : null,
+              type: s.type || null,
+            };
           } else {
             out[id] = null;
           }
@@ -182,6 +191,112 @@ const PATCH_HELPER = `
     }
     return { ok: missing.length === 0, schema, applied, missing };
   }
+`;
+
+// -- geometric auto-parenting (frames) ----------------------------------------
+
+/**
+ * True when point (cx, cy) lies inside the frame's bounds (inclusive edges).
+ * Frames arrive as { id, x, y, width, height, zIndex } with finite numbers.
+ * Exported for unit tests; injected into page evals via FRAME_PICK_HELPERS
+ * (single source of truth — the page gets the stringified Node source).
+ */
+export function frameContains(f, cx, cy) {
+  return (
+    Number.isFinite(f.x) &&
+    Number.isFinite(f.y) &&
+    Number.isFinite(f.width) &&
+    Number.isFinite(f.height) &&
+    cx >= f.x &&
+    cx <= f.x + f.width &&
+    cy >= f.y &&
+    cy <= f.y + f.height
+  );
+}
+
+/**
+ * Pick the frame containing point (cx, cy): candidates are frames with valid
+ * geometry ({ id, x, y, width, height, zIndex }). The winner is the
+ * SMALLEST-AREA containing frame; on an area tie the frame with the HIGHER
+ * zIndex wins. Returns the frame id, or null when no frame contains the point.
+ *
+ * This mirrors what the Holst UI does when an object is dropped inside a
+ * frame: it becomes a child of the innermost frame under the drop point.
+ *
+ * Exported for unit tests; injected into page evals via FRAME_PICK_HELPERS.
+ */
+export function pickContainingFrameId(frames, cx, cy) {
+  let best = null;
+  for (const f of frames || []) {
+    if (!f || typeof f !== 'object' || f.id == null) continue;
+    if (!frameContains(f, cx, cy)) continue;
+    if (f.width <= 0 || f.height <= 0) continue;
+    const area = f.width * f.height;
+    const z = Number.isFinite(f.zIndex) ? f.zIndex : 0;
+    if (!best || area < best.area || (area === best.area && z > best.z)) {
+      best = { id: f.id, area, z };
+    }
+  }
+  return best ? best.id : null;
+}
+
+/**
+ * frameOf(o) for the arrow auto-parent rule: an object belongs to its
+ * parentId frame when it has one; a frame belongs to itself; anything else
+ * (including missing objects) belongs to no frame.
+ */
+export function frameOfObject(o) {
+  if (!o || typeof o !== 'object') return null;
+  if (o.parentId != null) return o.parentId;
+  return o.type === 'frame' ? o.id : null;
+}
+
+/**
+ * Arrow auto-parent rule: an arrow attaches to a frame ONLY when both its
+ * endpoints resolve to objects whose frameOf() is the same non-null frame.
+ * Cross-frame and free-point arrows stay top-level. Returns the frame id or
+ * null.
+ */
+export function arrowAutoParentId(startOwner, endOwner) {
+  const sf = frameOfObject(startOwner);
+  const ef = frameOfObject(endOwner);
+  if (sf == null || ef == null || sf !== ef) return null;
+  return sf;
+}
+
+/**
+ * In-page helper: collect all frames with valid geometry from an objects
+ * accessor ({ list() -> [{ id, state }] }). Only used inside page evals (via
+ * FRAME_PICK_HELPERS) but defined in Node so the injected source stays in
+ * sync with the rest of the auto-parenting logic.
+ */
+function collectFrames(objs) {
+  const frames = [];
+  for (const { id, state } of objs.list()) {
+    const s = state || {};
+    if (s.type !== 'frame') continue;
+    const p = s.position || {};
+    if (
+      !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
+      !Number.isFinite(s.width) || !Number.isFinite(s.height)
+    ) {
+      continue;
+    }
+    frames.push({ id, x: p.x, y: p.y, width: s.width, height: s.height, zIndex: s.zIndex });
+  }
+  return frames;
+}
+
+/**
+ * Page snippet injected into evals that need geometric auto-parenting. The
+ * function sources are stringified from the Node implementations above, so
+ * there is exactly one implementation of the containment / smallest-area /
+ * tie-break rules.
+ */
+const FRAME_PICK_HELPERS = `
+  const collectFrames = ${collectFrames.toString()};
+  const frameContains = ${frameContains.toString()};
+  const pickContainingFrameId = ${pickContainingFrameId.toString()};
 `;
 
 function invalidateBoardCache(boardId) {
@@ -406,12 +521,13 @@ async function getBoardSession(boardId) {
 }
 
 /**
- * Read board geometry ({x,y,width,height}|null) for the given object ids in ONE
- * page evaluate. Missing ids are absent from the result; readers treat that as
- * null. Any failure (unknown schema, evaluate throw) yields an empty map, so
- * arrow anchoring degrades to the center fallback instead of failing the write.
+ * Read board geometry ({x,y,width,height,parentId,type}|null) for the given
+ * object ids in ONE page evaluate. Missing ids are absent from the result;
+ * readers treat that as null. Any failure (unknown schema, evaluate throw)
+ * yields an empty map, so arrow anchoring degrades to the center fallback
+ * and auto-parenting degrades to top-level instead of failing the write.
  *
- * @returns {Promise<Map<string, {x,y,width,height}|null>>}
+ * @returns {Promise<Map<string, {x,y,width,height,parentId,type}|null>>}
  */
 async function fetchRectMap(session, ids) {
   const unique = [...new Set((ids || []).filter((v) => v != null))];
@@ -458,9 +574,275 @@ export async function listBoards() {
   }
 }
 
+// -- raw-Y object reads (getBoardContent) -------------------------------------
+
 /**
- * Get full board content as the underlying Yjs JSON dump:
- * { documents: { docId: text }, objects: { oid: { type, position, documentId, ... } }, ... }
+ * Fold a NEW-schema object entry into a plain fields object.
+ *
+ * The new-schema entry (`backendService.yKeyValues.get(id)`) is a Y.Array of
+ * { key, val } pairs; its toJSON() renders `[{ key, val }, ...]`. Pairs are
+ * folded with LAST-WINS: the facade's set(key, value) deletes the old pair
+ * and pushes a new one, so the last pair for a key is the latest write.
+ * A plain fields object (old-schema entry or already-folded input) passes
+ * through unchanged.
+ *
+ * Exported for unit tests; injected into page evals via RAW_OBJECTS_HELPERS
+ * (single source of truth — the page gets the stringified Node source).
+ */
+export function foldKvEntry(entry) {
+  if (Array.isArray(entry)) {
+    const obj = {};
+    for (const kv of entry) {
+      if (kv && typeof kv === 'object' && Object.prototype.hasOwnProperty.call(kv, 'key')) {
+        obj[kv.key] = kv.val;
+      }
+    }
+    return obj;
+  }
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+/**
+ * Read the raw { key, val } pairs off a NEW-schema kv entry WITHOUT trusting
+ * the entry's toJSON(): like the old-schema field maps, the entry's toJSON()
+ * can be overridden by the app model and omit fields written outside the
+ * model (e.g. MCP-written parentId). Raw Y accessors (length + positional
+ * get) are NOT overridden, so they expose the stored pairs. Plain arrays pass
+ * through unchanged; per-slot read failures are skipped; a plain object
+ * (mock/simple entry) keeps the JSON-path fallback.
+ *
+ * Exported for unit tests; injected into page evals via RAW_OBJECTS_HELPERS
+ * (single source of truth — the page gets the stringified Node source).
+ */
+export function rawKvPairs(ent) {
+  if (Array.isArray(ent)) return ent;
+  if (ent && typeof ent === 'object') {
+    let n = null;
+    try {
+      n = ent.length;
+    } catch (e) {
+      n = null;
+    }
+    if (typeof n === 'number' && typeof ent.get === 'function') {
+      const pairs = [];
+      for (let i = 0; i < n; i++) {
+        try {
+          pairs.push(ent.get(i));
+        } catch (e) {
+          // skip unreadable slot
+        }
+      }
+      return pairs;
+    }
+  }
+  return ent && typeof ent.toJSON === 'function' ? ent.toJSON() : ent;
+}
+
+/**
+ * In-page helper: ONE single-pass dump of the board's objects straight from
+ * the raw Y structures — the exact structures the MCP write paths (add via
+ * backendService.add, patches via PATCH_HELPER) mutate, so what is read here
+ * is what the server persists after sync.
+ *
+ * WHY NOT yDoc.toJSON() alone: on live pages the model dump does not ingest
+ * parentId-style fields written outside the app's state model (raw Y and the
+ * server both carry the correct value — proven by reload-based probes), so
+ * freshly created/patched objects misreport parentId as null. Positions and
+ * colors read fine; the divergence is specific to fields written outside the
+ * model.
+ *
+ * Schema-aware (same detection order as PATCH_HELPER):
+ *   - NEW schema — `bs.yKeyValues` (id -> {key,val} entry): pairs are read
+ *     via raw Y accessors (length + positional get — NOT the possibly
+ *     model-overridden toJSON, see rawKvPairs) and folded last-wins via
+ *     foldKvEntry.
+ *   - OLD schema — `bs.yThrottleBackend.backend.objectsMap` (id -> field
+ *     Y.Map): each entry is read via RAW Y.Map accessors (keys()/get()).
+ *     The entry is a CUSTOM Y type (ctor 'rf') whose toJSON() is OVERRIDDEN
+ *     to render the app MODEL state — which lacks fields written outside the
+ *     model (e.g. MCP-written parentId) — while keys()/get() return the raw
+ *     storage. Plain objects (mock/simple entries) keep the JSON fallback.
+ *
+ * Performance: one in-page pass over all objects; no per-object evaluates.
+ * Returns { schema, objects } where objects is { id: plainFields }.
+ */
+export function collectRawObjects(base) {
+  const out = {};
+  const ds = typeof window !== 'undefined' ? window.ds : undefined;
+  const bs = ds && ds.backendService;
+  if (!bs) return { schema: 'unknown', objects: out };
+  const schemaOf = () => {
+    if (bs.yKeyValues && typeof bs.yKeyValues.get === 'function') return 'yKeyValues';
+    const tb = bs.yThrottleBackend;
+    if (tb && tb.backend && tb.backend.objectsMap && typeof tb.backend.objectsMap.get === 'function') {
+      return 'objectsMap';
+    }
+    return 'unknown';
+  };
+  // NEW schema: backendService.yKeyValues — id -> kv entry ({key,val} pairs).
+  const kv = bs.yKeyValues;
+  if (kv && typeof kv.get === 'function') {
+    let ids = null;
+    try {
+      if (typeof kv.keys === 'function') ids = Array.from(kv.keys());
+    } catch (e) {
+      ids = null;
+    }
+    if ((!ids || ids.length === 0) && typeof kv.forEach === 'function' && typeof kv.size === 'number') {
+      const collected = [];
+      try {
+        kv.forEach((_, k) => { collected.push(k); });
+        ids = collected;
+      } catch (e) {
+        ids = null;
+      }
+    }
+    if (!ids) {
+      // Fallback: the model dump knows every object id (its parentId may be
+      // stale, but the id set is complete).
+      const baseObjects = base && base.objects;
+      ids = baseObjects && typeof baseObjects === 'object' ? Object.keys(baseObjects) : [];
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      let ent = null;
+      try {
+        ent = kv.get(id);
+      } catch (e) {
+        ent = null;
+      }
+      if (ent == null) continue;
+      const folded = foldKvEntry(rawKvPairs(ent));
+      if (folded) out[id] = folded;
+    }
+    return { schema: schemaOf(), objects: out };
+  }
+  // OLD schema: yThrottleBackend.backend.objectsMap — id -> field Y.Map.
+  const tb = bs.yThrottleBackend;
+  const om = tb && tb.backend && tb.backend.objectsMap;
+  if (om && typeof om.keys === 'function') {
+    let ids = [];
+    try {
+      ids = Array.from(om.keys());
+    } catch (e) {
+      ids = [];
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      let ent = null;
+      try {
+        ent = om.get(id);
+      } catch (e) {
+        ent = null;
+      }
+      if (ent == null) continue;
+      // Read via RAW Y.Map accessors: the entry is a custom Y type ('rf')
+      // whose toJSON() is overridden to render the app MODEL state — which
+      // omits fields written outside the model (e.g. MCP-written parentId) —
+      // while the standard Y.Map accessors keys()/get() are NOT overridden
+      // and expose the raw storage. Per-key exceptions are skipped.
+      let plain = null;
+      if (typeof ent.keys === 'function' && typeof ent.get === 'function') {
+        plain = {};
+        let ks = [];
+        try {
+          ks = Array.from(ent.keys());
+        } catch (e) {
+          ks = [];
+        }
+        for (let k = 0; k < ks.length; k++) {
+          try {
+            const v = ent.get(ks[k]);
+            if (v !== undefined) plain[ks[k]] = v;
+          } catch (e) {
+            // skip unreadable key
+          }
+        }
+      } else {
+        // Plain object (mock/simple entry): keep the JSON-path fallback.
+        plain = ent && typeof ent.toJSON === 'function' ? ent.toJSON() : ent;
+      }
+      if (plain && typeof plain === 'object') out[id] = plain;
+    }
+    return { schema: schemaOf(), objects: out };
+  }
+  return { schema: schemaOf(), objects: out };
+}
+
+/**
+ * Page snippet injecting the raw-Y read helpers (stringified Node sources,
+ * same pattern as FRAME_PICK_HELPERS — one implementation, used in-page).
+ */
+const RAW_OBJECTS_HELPERS = `
+  const foldKvEntry = ${foldKvEntry.toString()};
+  const rawKvPairs = ${rawKvPairs.toString()};
+  const collectRawObjects = ${collectRawObjects.toString()};
+`;
+
+/**
+ * Overlay the raw-Y object truth onto the model-state dump (yDoc.toJSON()).
+ *
+ * Pragmatic merge per the fix contract: the model dump stays the base and
+ * each object's fields are OVERRIDDEN with the raw Y values (raw wins,
+ * field-by-field). Everything except `content.objects` passes through the
+ * model dump EXACTLY as before (documents, task-card-statusesStore,
+ * delete-events-metaStore, ...). When the raw dump is unavailable or empty
+ * the model dump is returned as-is (degraded to the old behavior, never
+ * worse).
+ *
+ * `objects` is normalized to { id: fields } either way: base entries that
+ * render as {key,val} pair arrays (new-schema stores) are folded too, and an
+ * array-of-entries base (with `id` fields) is accepted. Exported for unit
+ * tests.
+ *
+ * @param {object} base       — yDoc.toJSON() (model state)
+ * @param {object} rawObjects — { id: plainFields | [{key,val},...] } raw-Y dump
+ * @returns {object} content with corrected objects
+ */
+export function mergeRawObjects(base, rawObjects) {
+  const content = base && typeof base === 'object' ? { ...base } : {};
+  const raw = rawObjects && typeof rawObjects === 'object' ? rawObjects : {};
+  const rawIds = Object.keys(raw);
+  if (rawIds.length === 0) return content;
+
+  const baseObjects = {};
+  const b = content.objects;
+  if (b && typeof b === 'object') {
+    if (Array.isArray(b)) {
+      for (const entry of b) {
+        if (entry && typeof entry === 'object' && entry.id != null) {
+          baseObjects[entry.id] = foldKvEntry(entry);
+        }
+      }
+    } else {
+      for (const id of Object.keys(b)) {
+        baseObjects[id] = foldKvEntry(b[id]);
+      }
+    }
+  }
+  const objects = { ...baseObjects };
+  for (const id of rawIds) {
+    const baseFields = objects[id] && typeof objects[id] === 'object' ? objects[id] : {};
+    const rawFields = foldKvEntry(raw[id]);
+    if (rawFields) objects[id] = { ...baseFields, ...rawFields };
+  }
+  content.objects = objects;
+  return content;
+}
+
+/**
+ * Get full board content: { documents: { docId: text }, objects: { oid: { type,
+ * position, documentId, parentId, ... } }, ... } plus the other Yjs stores.
+ *
+ * The `objects` section reflects RAW Y truth (see collectRawObjects): the
+ * model dump (yDoc.toJSON()) is the base and every object's fields are
+ * overridden with the raw Y values, so freshly MCP-created/patched objects
+ * report the parentId (and every other field) the server holds after sync —
+ * matching what reload-based probes read. Non-object stores pass through
+ * EXACTLY as the model dump rendered them.
+ *
+ * getBoardSummary / searchBoardText build on this, so they inherit the fix.
+ * The boardCache stores the CORRECTED content; TTL/invalidation unchanged.
  */
 export async function getBoardContent(boardId) {
   const cached = getCachedBoard(boardId);
@@ -469,17 +851,20 @@ export async function getBoardContent(boardId) {
   const session = await getBoardSession(boardId);
   try {
     const meta = await gapiInPage(session, `/gapi/channel/${boardId}`).catch(() => null);
-    const yjson = await session.evaluate(
+    const dump = await session.evaluate(
       `(() => {
         try {
           const yDoc = window.ds.yPersistence.yDoc;
-          return yDoc.toJSON();
-        } catch (e) { return { __error: String(e) }; }
+          const base = yDoc.toJSON();
+          ${RAW_OBJECTS_HELPERS}
+          return { base, ...collectRawObjects(base) };
+        } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
-    if (yjson?.__error) throw new Error(yjson.__error);
-    const result = { meta, content: yjson };
-    boardCache.set(boardId, meta, yjson);
+    if (dump?.__error) throw new Error(dump.__error + (dump.stack ? '\n' + dump.stack : ''));
+    const content = mergeRawObjects(dump.base, dump.objects);
+    const result = { meta, content };
+    boardCache.set(boardId, meta, content);
     return result;
   } finally {
     await session.release();
@@ -508,6 +893,10 @@ export async function searchBoardText(boardId, query) {
  * Add a sticker to a board. Returns the new object id.
  * The sticker text content is stored in a separate "document" (Y.Map keyed by docId).
  * Coordinates are absolute board coords; default size 192x192.
+ *
+ * When no explicit parentId is passed, the sticker is auto-parented to the
+ * smallest frame containing its center (computed in the same evaluate from
+ * the current board state); an explicit parentId always wins.
  */
 export async function addSticker(boardId, { text, x, y, width = 192, height = 192, color = 'yellow', parentId = null }) {
   invalidateBoardCache(boardId);
@@ -517,10 +906,21 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
+          // Auto-parent: smallest frame containing the object center. The
+          // explicit literal is kept inline (parentId: <json> || autoParentId)
+          // so an explicit parentId wins and stays greppable in the eval.
+          const explicitParentId = ${JSON.stringify(parentId || null)};
+          let autoParentId = explicitParentId;
+          if (explicitParentId == null) {
+            const cx = ${Number(x) + (width || 192) / 2};
+            const cy = ${Number(y) + (height || 192) / 2};
+            autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
+          }
           const fields = {
             type: 'sticker',
             documentId: newDocId,
@@ -531,10 +931,10 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: ${JSON.stringify(parentId || null)},
+            parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -839,6 +1239,38 @@ function normalizeArrowEndpoint(ep) {
 }
 
 /**
+ * Nominal sizes used for batch rect computation (arrow anchoring) and by the
+ * geometric auto-parent rule (itemRect). Types with no predictable size
+ * (simple-text) are absent — they fall back to the generic 192x192 box.
+ */
+const DEFAULT_SIZE = {
+  shape: { width: 240, height: 48 },
+  sticker: { width: 192, height: 192 },
+  frame: { width: 800, height: 600 },
+  stamp: { width: 60, height: 60 },
+};
+
+/**
+ * Nominal rect for an addObjects item, used by the geometric auto-parent
+ * rule (center containment). Mirrors the arrow-anchoring DEFAULT_SIZE map:
+ * type defaults where the item omits width/height, and a 192x192 fallback
+ * for types with no predictable size (simple-text). Returns null when x/y
+ * are not finite numbers.
+ *
+ * @param {object} it — addObjects item
+ * @returns {{ x, y, width, height } | null}
+ */
+function itemRect(it) {
+  const def = DEFAULT_SIZE[it.type];
+  const width = it.width != null ? Number(it.width) : def ? def.width : undefined;
+  const height = it.height != null ? Number(it.height) : def ? def.height : undefined;
+  const x = Number(it.x);
+  const y = Number(it.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y, width: width || 192, height: height || 192 };
+}
+
+/**
  * Add multiple objects in a single round-trip. Accepts an array of item
  * descriptors and returns `{ ok, created: [{ index, id, docId, text }], count }`.
  *
@@ -865,6 +1297,13 @@ function normalizeArrowEndpoint(ep) {
  * border, side facing the other endpoint), or { x, y }. Anchor resolution
  * happens in Node before the write; any fallbacks are returned as `warnings`
  * alongside the created ids.
+ *
+ * Geometric auto-parenting: items WITHOUT an explicit parentId attach to the
+ * smallest frame containing their center — candidates are the board's frames
+ * plus frames from earlier items of the same batch (an item created before a
+ * frame in the batch is never parented to it). Frames themselves are never
+ * auto-parented. Arrows attach only when both endpoints land in the same
+ * frame (see addArrow). The response items echo the effective `parentId`.
  *
  * For very large batches (hundreds of objects) consider chunking at ~50 items
  * per call to keep the eval payload sane.
@@ -930,12 +1369,6 @@ export async function addObjects(boardId, items) {
 
   // Spec rects for this batch (arrows excluded; simple-text has no predictable
   // size without explicit width/height, so it stays unanchored → center + warning).
-  const DEFAULT_SIZE = {
-    shape: { width: 240, height: 48 },
-    sticker: { width: 192, height: 192 },
-    frame: { width: 800, height: 600 },
-    stamp: { width: 60, height: 60 },
-  };
   const specRects = new Map();
   const externalIds = [];
   for (const it of items) {
@@ -976,13 +1409,30 @@ export async function addObjects(boardId, items) {
       warnings.push(...ws);
     }
 
-    // Pre-build fields in Node (validates + sanitizes). We don't know baseZ
-    // until the page tells us maxZ(), so we leave zIndex out here and assign
-    // it page-side. We pass the pre-built fields (minus zIndex/created, which
-    // are page-side concerns) as a JSON payload.
+    // Geometric auto-parenting descriptors, computed per item in Node:
+    //   - explicit parentId (string; {ref} already resolved above) always
+    //     wins — kind 'none';
+    //   - frame items are NEVER auto-parented (they stay root) but register
+    //     themselves as candidates for LATER items — kind 'frame-self';
+    //   - other items carry a nominal rect (itemRect) and use the
+    //     smallest-containing-frame-by-center rule — kind 'center';
+    //   - arrows use the both-ends-same-frame rule — kind 'arrow'.
+    // The actual frame lookups happen IN the creation evaluate (one
+    // round-trip): frames come from the live board state plus frames from
+    // earlier batch items; external arrow-endpoint owners are read from the
+    // board in the same eval.
     const built = items.map((it, i) => {
-      const { fields, text } = buildObjectFields(it, 0, it.parentId ?? null); // zIndex placeholder
-      return { index: i, id: it.id, fields, text };
+      const explicit = typeof it.parentId === 'string' && it.parentId !== '' ? it.parentId : null;
+      const { fields, text } = buildObjectFields(it, 0, explicit); // zIndex placeholder
+      let auto;
+      if (it.type === 'frame') {
+        auto = { kind: 'frame-self', rect: itemRect(it) };
+      } else if (it.type === 'arrow') {
+        auto = explicit != null ? { kind: 'none' } : { kind: 'arrow' };
+      } else {
+        auto = explicit != null ? { kind: 'none' } : { kind: 'center', rect: itemRect(it) };
+      }
+      return { index: i, id: it.id, fields, text, auto };
     });
     // Step 1: ONE evaluate to create ALL objects.
     // Each object gets a fresh UUID + (if it has text) a fresh docId.
@@ -993,9 +1443,15 @@ export async function addObjects(boardId, items) {
     // (the page-context bits) and calls objs.add(). Core fields (type,
     // position, width, height, parentId, updated) come straight from the
     // pre-built fields and cannot be clobbered.
+    //
+    // Geometric auto-parenting also runs HERE (one round-trip): items whose
+    // auto descriptor is 'center' attach to the smallest frame containing
+    // their center among board frames + frames from earlier batch items;
+    // 'arrow' items use the both-ends rule; frames themselves never attach.
     const created = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const crypto = window.crypto || crypto;
@@ -1003,6 +1459,62 @@ export async function addObjects(boardId, items) {
           const out = [];
           const built = ${JSON.stringify(built)};
           const now = Date.now();
+
+          // -- geometric auto-parenting (no explicit parentId) --
+          const frameOf = (o) =>
+            o && o.parentId != null ? o.parentId : o && o.type === 'frame' ? o.id : null;
+          const extIds = new Set(${JSON.stringify(externalIds)});
+          const extOwners = {};
+          if (extIds.size) {
+            for (const { id, state } of objs.list()) {
+              if (!extIds.has(id)) continue;
+              const s = state || {};
+              extOwners[id] = { parentId: s.parentId != null ? s.parentId : null, type: s.type || null };
+            }
+          }
+          // Pass 1 (in order): frames + center-rule items. A frame created
+          // earlier in the batch becomes a candidate for LATER items only.
+          const frames = collectFrames(objs);
+          const batchFrames = [];
+          const itemFrameOf = {};
+          for (const b of built) {
+            const kind = b.auto ? b.auto.kind : 'none';
+            if (kind === 'frame-self') {
+              itemFrameOf[b.id] = b.fields.parentId || b.id;
+              if (b.auto.rect) batchFrames.push({ id: b.id, ...b.auto.rect, zIndex: b.index });
+            } else if (kind === 'center') {
+              let p = b.fields.parentId || null;
+              if (!p && b.auto.rect) {
+                p = pickContainingFrameId(
+                  frames.concat(batchFrames),
+                  b.auto.rect.x + b.auto.rect.width / 2,
+                  b.auto.rect.y + b.auto.rect.height / 2
+                );
+              }
+              b.fields.parentId = p;
+              itemFrameOf[b.id] = p;
+            } else if (kind === 'arrow') {
+              itemFrameOf[b.id] = null;
+            } else {
+              itemFrameOf[b.id] = b.fields.parentId || null;
+            }
+          }
+          // Pass 2: arrows — both endpoints must land in the same frame.
+          for (const b of built) {
+            if (!b.auto || b.auto.kind !== 'arrow') continue;
+            let p = b.fields.parentId || null;
+            if (!p) {
+              const ownerFrame = (id) =>
+                id != null && Object.prototype.hasOwnProperty.call(itemFrameOf, id)
+                  ? itemFrameOf[id]
+                  : frameOf(extOwners[id]);
+              const sf = b.fields.start && b.fields.start.objectId != null ? ownerFrame(b.fields.start.objectId) : null;
+              const ef = b.fields.end && b.fields.end.objectId != null ? ownerFrame(b.fields.end.objectId) : null;
+              if (sf != null && sf === ef) p = sf;
+            }
+            b.fields.parentId = p;
+          }
+
           for (let i = 0; i < built.length; i++) {
             const b = built[i];
             const id = b.id || crypto.randomUUID();
@@ -1017,7 +1529,7 @@ export async function addObjects(boardId, items) {
             };
 
             objs.add(fields, id);
-            out.push({ index: b.index, id, docId, text: b.text != null ? b.text : null });
+            out.push({ index: b.index, id, docId, text: b.text != null ? b.text : null, parentId: fields.parentId || null });
           }
           return { ok: true, created: out };
         } catch (e) {
@@ -1117,6 +1629,9 @@ export async function deleteObject(boardId, objectId) {
 /**
  * Add a section header — a shape (square by default) with a text label inside.
  * shapeType: 'square' | 'circle' | 'round-rect' | 'rhombus' | 'triangle' (Holst supports more)
+ *
+ * When no explicit parentId is passed, the shape is auto-parented to the
+ * smallest frame containing its center (see addSticker).
  */
 export async function addShape(boardId, {
   text = '',
@@ -1138,10 +1653,18 @@ export async function addShape(boardId, {
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
+          const explicitParentId = ${JSON.stringify(parentId || null)};
+          let autoParentId = explicitParentId;
+          if (explicitParentId == null) {
+            const cx = ${Number(x) + (width || 192) / 2};
+            const cy = ${Number(y) + (height || 192) / 2};
+            autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
+          }
           const fields = {
             type: 'shape',
             shapeType: ${JSON.stringify(shapeType)},
@@ -1156,10 +1679,10 @@ export async function addShape(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: ${JSON.stringify(parentId || null)},
+            parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -1176,6 +1699,10 @@ export async function addShape(boardId, {
 
 /**
  * Add a simple-text label (typed via T in UI). Sized automatically by content.
+ *
+ * When no explicit parentId is passed, the label is auto-parented to the
+ * smallest frame containing its center. simple-text has no predictable
+ * width/height, so a nominal 192x192 box is used for the center.
  */
 export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
   invalidateBoardCache(boardId);
@@ -1185,10 +1712,19 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
           const newDocId = (window.crypto || crypto).randomUUID();
+          const explicitParentId = ${JSON.stringify(parentId || null)};
+          let autoParentId = explicitParentId;
+          if (explicitParentId == null) {
+            // nominal 192x192 box (auto-sized content, matches the generic fallback)
+            const cx = ${Number(x) + 192 / 2};
+            const cy = ${Number(y) + 192 / 2};
+            autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
+          }
           const fields = {
             type: 'simple-text',
             position: { x: ${Number(x)}, y: ${Number(y)} },
@@ -1196,10 +1732,10 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: ${JSON.stringify(parentId || null)},
+            parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -1220,6 +1756,12 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
  * then auto-placed on the border side facing the other endpoint (side
  * midpoint, like the Holst UI) — or an explicit { objectId, relativePoint }.
  * Returns { ok, id, warnings }.
+ *
+ * Auto-parenting (no explicit parentId): the arrow attaches to a frame only
+ * when BOTH endpoints resolve to objects that belong to the same frame
+ * (frameOf(o) = o.parentId, or the object itself when it is a frame).
+ * Cross-frame and free-point arrows stay top-level. An explicit parentId
+ * always wins.
  */
 export async function addArrow(boardId, {
   start,           // { x, y } | { objectId, relativePoint: {x, y} }
@@ -1231,8 +1773,16 @@ export async function addArrow(boardId, {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
-    const rectMap = await fetchRectMap(session, [start?.objectId, end?.objectId]);
+    const anchorIds = [start?.objectId, end?.objectId];
+    const rectMap = await fetchRectMap(session, anchorIds);
     const { start: resolvedStart, end: resolvedEnd, warnings } = resolveArrow(start, end, rectMap);
+    // Arrow auto-parent: frameOf() of both endpoint owners must match. Owner
+    // info (parentId/type) rides in the SAME geometry read as the anchors.
+    const ownerOf = (id) => (id != null && rectMap.has(id) ? rectMap.get(id) : null);
+    const autoParentId = arrowAutoParentId(
+      ownerOf(start?.objectId),
+      ownerOf(end?.objectId)
+    );
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
@@ -1268,10 +1818,10 @@ export async function addArrow(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: ${JSON.stringify(parentId || null)},
+            parentId: ${JSON.stringify(parentId || autoParentId)},
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId };
+          return { ok: true, id: newId, parentId: ${JSON.stringify(parentId || autoParentId)} };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -1288,21 +1838,35 @@ export async function addArrow(boardId, {
  * the Holst app does the same when a frame is dragged; child coordinates
  * stay absolute.
  *
+ * Geometric re-parenting (non-frame, non-arrow targets): the object attaches
+ * to the smallest frame containing its NEW center, and detaches (parentId
+ * set to null) when its new center leaves the bounds of its current parent
+ * frame. Moving within the same parent changes nothing. Frames skip this
+ * logic entirely (their children move with them); arrows are never
+ * re-parented by a move.
+ *
  * Persistence goes through the schema-aware direct-Y path (PATCH_HELPER):
- * frame + children are written by ONE transact with origin 'WITHOUT_HISTORY'
- * (backendService.update() would silently drop the fields). Before the
- * browser context is released, the write waits for the server ack (5s cap,
- * fallback flush — never hangs), because a direct-Y write that hasn't been
- * acked is dropped when the page goes away.
+ * the position patch and the (optional) parentId patch are written by ONE
+ * transact with origin 'WITHOUT_HISTORY' (backendService.update() would
+ * silently drop the fields). Before the browser context is released, the
+ * write waits for the server ack (5s cap, fallback flush — never hangs),
+ * because a direct-Y write that hasn't been acked is dropped when the page
+ * goes away.
+ *
+ * The response includes `reparented: { from, to }` — present ONLY when the
+ * re-parenting decision changed the parentId.
  */
 export async function moveObject(boardId, objectId, { x, y }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
-    // Step 1: look up the target and, for frames, its direct children.
+    // Step 1: look up the target (with its current parentId/size) and, for
+    // frames, its direct children; also collect all frames for the
+    // re-parenting decision.
     const target = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const targetId = ${JSON.stringify(objectId)};
@@ -1314,11 +1878,17 @@ export async function moveObject(boardId, objectId, { x, y }) {
               if (o.id !== targetId && o.state.parentId === targetId) children.push(o);
             }
           }
+          const frames = collectFrames(objs).filter((f) => f.id !== targetId);
+          const st = self ? self.state || {} : {};
           return {
             ok: true,
-            type: self ? self.state.type || null : null,
-            position: self ? self.state.position || null : null,
+            type: self ? st.type || null : null,
+            position: self ? st.position || null : null,
+            parentId: st.parentId != null ? st.parentId : null,
+            width: Number.isFinite(st.width) ? st.width : null,
+            height: Number.isFinite(st.height) ? st.height : null,
             children: children.map((o) => ({ id: o.id, position: o.state.position || null })),
+            frames,
           };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
@@ -1326,8 +1896,31 @@ export async function moveObject(boardId, objectId, { x, y }) {
     if (target?.__error) throw new Error(target.__error + (target.stack ? '\n' + target.stack : ''));
 
     // Step 2: compute the write set — the object itself plus, for a frame,
-    // every direct child shifted by the frame's delta.
+    // every direct child shifted by the frame's delta. Non-frame, non-arrow
+    // targets also get a re-parenting decision against the new center.
     const updates = [{ id: objectId, position: { x: Number(x), y: Number(y) } }];
+    let reparented = null;
+    if (target && target.type && target.type !== 'frame' && target.type !== 'arrow') {
+      const w = target.width || 192;
+      const h = target.height || 192;
+      const cx = Number(x) + w / 2;
+      const cy = Number(y) + h / 2;
+      const cur = target.parentId != null ? target.parentId : null;
+      const G = pickContainingFrameId(target.frames || [], cx, cy);
+      if (G != null && G !== cur) {
+        // Attach (or re-attach) to the smallest frame containing the new center.
+        reparented = { from: cur, to: G };
+        updates[0].parentId = G;
+      } else if (G == null && cur != null) {
+        // No frame contains the new center: detach when the center left the
+        // current parent's bounds (still inside the parent → no-op).
+        const P = (target.frames || []).find((f) => f.id === cur);
+        if (P && !frameContains(P, cx, cy)) {
+          reparented = { from: cur, to: null };
+          updates[0].parentId = null;
+        }
+      }
+    }
     if (target && target.type === 'frame' && target.position) {
       const dx = Number(x) - target.position.x;
       const dy = Number(y) - target.position.y;
@@ -1341,18 +1934,23 @@ export async function moveObject(boardId, objectId, { x, y }) {
     // Step 3: apply all updates in ONE direct-Y transact. backendService.update()
     // cannot be used here: its 2nd argument is a history flag / throttle key,
     // not content — field writes through it silently persist nothing on both
-    // board schemas. See PATCH_HELPER for the schema-aware paths.
+    // board schemas. See PATCH_HELPER for the schema-aware paths. The
+    // (optional) parentId patch rides in the SAME transact as the position.
     const result = await session.evaluate(
       `(() => {
         ${PATCH_HELPER}
         try {
           const updates = ${JSON.stringify(updates)};
-          const patches = updates.map((u) => ({ id: u.id, patch: { position: u.position } }));
+          const patches = updates.map((u) => {
+            const patch = { position: u.position };
+            if (Object.prototype.hasOwnProperty.call(u, 'parentId')) patch.parentId = u.parentId;
+            return { id: u.id, patch };
+          });
           const r = applyDirectPatches(patches);
           if (r.missing.includes(${JSON.stringify(objectId)})) {
             return { __error: 'object not found: ' + ${JSON.stringify(objectId)} };
           }
-          return {
+          const out = {
             ok: true,
             id: ${JSON.stringify(objectId)},
             position: { x: ${Number(x)}, y: ${Number(y)} },
@@ -1360,6 +1958,9 @@ export async function moveObject(boardId, objectId, { x, y }) {
             schema: r.schema,
             appliedCount: r.applied.length,
           };
+          const rp = ${JSON.stringify(reparented)};
+          if (rp) out.reparented = rp;
+          return out;
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -1458,6 +2059,9 @@ export async function addFrame(boardId, {
 /**
  * Add a stamp (emoji or text-stamp). Default size 60×60.
  * For emoji pass any emoji char in `text` (e.g., '❤️', '🐈', '🔥').
+ *
+ * When no explicit parentId is passed, the stamp is auto-parented to the
+ * smallest frame containing its center (see addSticker).
  */
 export async function addStamp(boardId, {
   text,
@@ -1474,9 +2078,17 @@ export async function addStamp(boardId, {
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${FRAME_PICK_HELPERS}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
+          const explicitParentId = ${JSON.stringify(parentId || null)};
+          let autoParentId = explicitParentId;
+          if (explicitParentId == null) {
+            const cx = ${Number(x) + (width || 192) / 2};
+            const cy = ${Number(y) + (height || 192) / 2};
+            autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
+          }
           const fields = {
             type: 'stamp',
             data: { type: ${JSON.stringify(stampType)}, text: ${JSON.stringify(text)} },
@@ -1486,10 +2098,10 @@ export async function addStamp(boardId, {
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
             updated: null,
-            parentId: ${JSON.stringify(parentId || null)},
+            parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId };
+          return { ok: true, id: newId, parentId: autoParentId || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );

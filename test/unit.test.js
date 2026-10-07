@@ -21,10 +21,21 @@ import {
   buildObjectFields,
   addArrow,
   addObjects,
+  addShape,
+  addSimpleText,
+  addStamp,
   addSticker,
   moveObject,
   resizeObject,
   setColor,
+  frameContains,
+  pickContainingFrameId,
+  frameOfObject,
+  arrowAutoParentId,
+  getBoardContent,
+  mergeRawObjects,
+  foldKvEntry,
+  collectRawObjects,
 } from '../src/holst.js';
 import { browserManager, clearStaleSingletonLocks } from '../src/cdp.js';
 import { getHolstConfig } from '../src/config.js';
@@ -2063,6 +2074,79 @@ describe('direct-Y patch writes: moveObject / resizeObject / setColor (fake sess
     }
   });
 
+  // 0.6.0 e2e regression: during a FRAME move, an unparented arrow whose
+  // endpoints are geometrically inside the frame must NOT be adopted —
+  // frame moves propagate the delta ONLY to current children
+  // (parentId === frameId), arrows are never re-parented by a move, and no
+  // object may gain/lose parentId as a side effect of the move.
+  it('frame move does NOT adopt an unparented arrow whose endpoints are geometrically inside', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: {
+        frame1: { type: 'frame', position: { x: 0, y: 0 }, width: 400, height: 400 },
+        arrow1: { type: 'arrow', parentId: null, position: { x: 0, y: 0 } },
+      },
+    });
+    try {
+      const result = await moveObject('board-1', 'frame1', { x: 100, y: 50 });
+      assert.equal(result.ok, true);
+      assert.equal(result.movedChildren, 0, 'an unparented arrow is not a child — must not be moved');
+      assert.equal('reparented' in result, false, 'a frame move never reports re-parenting');
+
+      const updates = JSON.parse(fake.writeExpr().match(/const updates = (\[.*?\]);/s)[1]);
+      assert.deepEqual(
+        updates.map((u) => u.id),
+        ['frame1'],
+        'only the frame itself is in the write set — no adoption'
+      );
+      assert.ok(
+        updates.every((u) => !Object.prototype.hasOwnProperty.call(u, 'parentId')),
+        'no object may gain/lose parentId during a frame move'
+      );
+      assert.equal(
+        fake.kvRecs.get('arrow1').sets.length,
+        0,
+        'the arrow record must not be patched at all'
+      );
+    } finally {
+      fake.restore();
+    }
+  });
+
+  // Semantic to preserve: an arrow that ALREADY has parentId === frameId moves
+  // with the frame as a regular child (its nominal position (0,0) shifts by
+  // the frame delta), via a position-only patch.
+  it('an arrow already parented to the frame moves with it as a regular child (position-only patch)', async () => {
+    const fake = installPatchSession({
+      schema: 'new',
+      objects: {
+        frame1: { type: 'frame', position: { x: 0, y: 0 }, width: 400, height: 400 },
+        arrow1: { type: 'arrow', parentId: 'frame1', position: { x: 0, y: 0 } },
+      },
+    });
+    try {
+      const result = await moveObject('board-1', 'frame1', { x: 100, y: 50 });
+      assert.equal(result.ok, true);
+      assert.equal(result.movedChildren, 1, 'the parented arrow moves with the frame');
+
+      const updates = JSON.parse(fake.writeExpr().match(/const updates = (\[.*?\]);/s)[1]);
+      const arrowUpdate = updates.find((u) => u.id === 'arrow1');
+      assert.ok(arrowUpdate, 'parented arrow must be in the write set');
+      assert.deepEqual(arrowUpdate.position, { x: 100, y: 50 }, 'nominal (0,0) shifts by the frame delta');
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(arrowUpdate, 'parentId'),
+        false,
+        'position-only patch — parentId untouched'
+      );
+      assert.ok(
+        fake.kvRecs.get('arrow1').sets.every(([k]) => k !== 'parentId'),
+        'the arrow keeps its parentId'
+      );
+    } finally {
+      fake.restore();
+    }
+  });
+
   it('resizeObject writes width/height through the same direct-Y path', async () => {
     const fake = installPatchSession({
       schema: 'old',
@@ -2154,5 +2238,871 @@ describe('direct-Y patch writes: moveObject / resizeObject / setColor (fake sess
     } finally {
       fake.restore();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Geometric auto-parenting (0.6.0): pure containment + arrow rules
+// ---------------------------------------------------------------------------
+
+describe('geometric auto-parenting: containment rule (pure)', () => {
+  const FRAMES = [
+    { id: 'outer', x: 0, y: 0, width: 1000, height: 1000, zIndex: -1 },
+    { id: 'inner', x: 100, y: 100, width: 200, height: 200, zIndex: -2 },
+  ];
+
+  // T26
+  it('picks the frame that contains the point (inclusive bounds)', () => {
+    assert.equal(pickContainingFrameId(FRAMES, 150, 150), 'inner');
+    assert.equal(pickContainingFrameId(FRAMES, 50, 50), 'outer');
+    assert.equal(pickContainingFrameId(FRAMES, 100, 100), 'inner', 'center exactly on the edge counts as inside');
+  });
+
+  it('smallest containing frame wins over a bigger enclosing one', () => {
+    assert.equal(pickContainingFrameId(FRAMES, 150, 150), 'inner', 'inner area 200x200 < outer 1000x1000');
+    assert.equal(pickContainingFrameId(FRAMES, 900, 900), 'outer', 'point only inside outer');
+  });
+
+  it('no containing frame → null (also for empty/missing candidates)', () => {
+    assert.equal(pickContainingFrameId(FRAMES, 2000, 2000), null);
+    assert.equal(pickContainingFrameId([], 10, 10), null);
+    assert.equal(pickContainingFrameId(null, 10, 10), null);
+  });
+
+  it('area tie → higher zIndex wins (order-independent)', () => {
+    const ties = [
+      { id: 'low', x: 0, y: 0, width: 100, height: 100, zIndex: 5 },
+      { id: 'high', x: 0, y: 0, width: 100, height: 100, zIndex: 9 },
+    ];
+    assert.equal(pickContainingFrameId(ties, 50, 50), 'high');
+    assert.equal(pickContainingFrameId([...ties].reverse(), 50, 50), 'high');
+  });
+
+  it('frames with invalid geometry are skipped', () => {
+    const bad = [
+      { id: 'no-geom', x: NaN, y: 0, width: 100, height: 100, zIndex: 100 },
+      { id: 'no-id', x: 0, y: 0, width: 1, height: 1 },
+      { id: 'ok', x: 0, y: 0, width: 100, height: 100, zIndex: 1 },
+    ];
+    assert.equal(pickContainingFrameId(bad, 50, 50), 'ok');
+    assert.equal(frameContains({ x: 0, y: 0, width: NaN, height: 10 }, 5, 5), false);
+  });
+});
+
+describe('geometric auto-parenting: arrow both-ends rule (pure)', () => {
+  it('frameOfObject: parentId wins; a frame maps to itself; plain objects → null', () => {
+    assert.equal(frameOfObject({ id: 'a', type: 'sticker', parentId: 'f1' }), 'f1');
+    assert.equal(frameOfObject({ id: 'f1', type: 'frame', parentId: null }), 'f1', 'a frame belongs to itself');
+    assert.equal(frameOfObject({ id: 'a', type: 'sticker', parentId: null }), null);
+    assert.equal(frameOfObject(undefined), null, 'missing owner → no frame');
+  });
+
+  it('both endpoints owned by the same frame → that frame', () => {
+    assert.equal(
+      arrowAutoParentId({ type: 'sticker', parentId: 'f1' }, { type: 'shape', parentId: 'f1' }),
+      'f1'
+    );
+    assert.equal(
+      arrowAutoParentId({ id: 'f1', type: 'frame', parentId: null }, { type: 'sticker', parentId: 'f1' }),
+      'f1',
+      'a frame-anchored endpoint counts as the frame itself'
+    );
+  });
+
+  it('cross-frame endpoints → null', () => {
+    assert.equal(
+      arrowAutoParentId({ type: 'sticker', parentId: 'f1' }, { type: 'sticker', parentId: 'f2' }),
+      null
+    );
+  });
+
+  it('free points / missing owners → null', () => {
+    assert.equal(arrowAutoParentId(null, { type: 'sticker', parentId: 'f1' }), null);
+    assert.equal(arrowAutoParentId({ type: 'sticker', parentId: 'f1' }, null), null);
+    assert.equal(arrowAutoParentId(undefined, undefined), null);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Geometric auto-parenting on add* (creation eval executed against mocked
+// window.ds — the same technique as the direct-Y patch suites: the captured
+// expression is a self-contained IIFE over window.ds, so it is evaled for
+// real and the captured backend.add() fields are asserted)
+// ---------------------------------------------------------------------------
+
+describe('geometric auto-parenting on add* (mocked window.ds)', () => {
+  // Runs the write tool and evals its captured creation expression in a
+  // mocked window.ds: backendService.getCurrentState answers from `board`,
+  // backend.add() captures the created fields.
+  async function runCreationEval(callTool, { board = {} } = {}) {
+    const exprs = [];
+    const session = {
+      evaluate: async (expr) => {
+        exprs.push(expr);
+        if (expr.includes('yDocs.has(')) return true; // setDocumentText poll
+        return { ok: true };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    try {
+      await callTool();
+    } finally {
+      browserManager.getSession = real;
+    }
+    const write = exprs.find((e) => e.includes('objs.add(fields,'));
+    assert.ok(write, 'creation evaluate must be captured');
+    const entries = Object.entries(board).map(([id, state]) => ({ id, state }));
+    const added = [];
+    let n = 0;
+    const mockWindow = {
+      crypto: { randomUUID: () => `mock-uuid-${++n}` },
+      ds: {
+        backendService: {
+          getCurrentState: () => entries.map((e) => ({ ...e })),
+          add: (fields, _flag, id) => added.push({ id, fields }),
+        },
+      },
+    };
+    const result = new Function('window', 'return (' + write + ')')(mockWindow);
+    assert.ok(result && result.ok, 'creation eval must succeed against the mock: ' + (result && result.__error));
+    return { result, added };
+  }
+
+  const FRAME = { type: 'frame', position: { x: 0, y: 0 }, width: 500, height: 400, zIndex: -1 };
+
+  it('add_sticker lands in the frame containing its center', async () => {
+    // center = (120 + 96, 130 + 96) = (216, 226) → inside 0..500 × 0..400
+    const { result, added } = await runCreationEval(
+      () => addSticker('board-1', { text: 'hi', x: 120, y: 130 }),
+      { board: { 'frame-auto-1': FRAME } }
+    );
+    assert.equal(added[0].fields.parentId, 'frame-auto-1');
+    assert.equal(result.parentId, 'frame-auto-1', 'the response echoes the effective parentId');
+  });
+
+  it('add_sticker stays top-level when its center is outside every frame', async () => {
+    const { added } = await runCreationEval(
+      () => addSticker('board-1', { text: 'hi', x: 700, y: 700 }),
+      { board: { 'frame-auto-1': FRAME } }
+    );
+    assert.equal(added[0].fields.parentId, null);
+  });
+
+  it('explicit parentId beats the geometric pick', async () => {
+    const { added } = await runCreationEval(
+      () => addSticker('board-1', { text: 'hi', x: 120, y: 130, parentId: 'explicit-frame' }),
+      { board: { 'frame-auto-1': FRAME } }
+    );
+    assert.equal(added[0].fields.parentId, 'explicit-frame');
+  });
+
+  it('add_shape center rule uses the shape size (240×48)', async () => {
+    // shape at (10,1): center = (10+120, 1+24) = (130, 25) → inside 0..300 × 0..50
+    const { added } = await runCreationEval(
+      () => addShape('board-1', { text: 's', x: 10, y: 1 }),
+      { board: { f: { type: 'frame', position: { x: 0, y: 0 }, width: 300, height: 50, zIndex: -1 } } }
+    );
+    assert.equal(added[0].fields.parentId, 'f');
+  });
+
+  it('add_stamp auto-parents by center (60×60)', async () => {
+    const { added } = await runCreationEval(
+      () => addStamp('board-1', { text: '🔥', x: 100, y: 100 }),
+      { board: { 'frame-auto-1': FRAME } }
+    );
+    assert.equal(added[0].fields.parentId, 'frame-auto-1');
+  });
+
+  it('add_simple_text uses the nominal 192×192 box for the center', async () => {
+    // center = (0 + 96, 0 + 96) → inside 0..100 × 0..100
+    const { added } = await runCreationEval(
+      () => addSimpleText('board-1', { text: 't', x: 0, y: 0 }),
+      { board: { f: { type: 'frame', position: { x: 0, y: 0 }, width: 100, height: 100, zIndex: -1 } } }
+    );
+    assert.equal(added[0].fields.parentId, 'f');
+  });
+
+  it('add_simple_text stays top-level outside every frame', async () => {
+    const { added } = await runCreationEval(
+      () => addSimpleText('board-1', { text: 't', x: 500, y: 500 }),
+      { board: { 'frame-auto-1': FRAME } }
+    );
+    assert.equal(added[0].fields.parentId, null);
+  });
+});
+
+describe('add_arrow auto-parent: both-ends rule through the write path (fake session)', () => {
+  function installGeomSession(geometry) {
+    const calls = [];
+    const session = {
+      evaluate: async (expr) => {
+        calls.push(expr);
+        if (expr.includes('.getGeometry(')) return { ...geometry };
+        return { ok: true };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      calls,
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+  const writeParent = (calls) => {
+    const write = calls.find((e) => e.includes('objs.add(fields, newId)'));
+    const m = write && write.match(/parentId: (null|"(?:[^"\\]|\\.)*")/);
+    return m ? JSON.parse(m[1]) : undefined;
+  };
+
+  it('both endpoints owned by the same frame → arrow gets that parentId', async () => {
+    const { calls, restore } = installGeomSession({
+      a: { x: 0, y: 0, width: 100, height: 100, parentId: 'frame-1', type: 'sticker' },
+      b: { x: 300, y: 0, width: 100, height: 100, parentId: 'frame-1', type: 'shape' },
+    });
+    try {
+      const r = await addArrow('board-1', { start: { objectId: 'a' }, end: { objectId: 'b' } });
+      assert.equal(r.ok, true);
+      assert.equal(writeParent(calls), 'frame-1');
+    } finally {
+      restore();
+    }
+  });
+
+  it('cross-frame endpoints → arrow stays top-level', async () => {
+    const { calls, restore } = installGeomSession({
+      a: { x: 0, y: 0, width: 100, height: 100, parentId: 'frame-1', type: 'sticker' },
+      b: { x: 300, y: 0, width: 100, height: 100, parentId: 'frame-2', type: 'shape' },
+    });
+    try {
+      await addArrow('board-1', { start: { objectId: 'a' }, end: { objectId: 'b' } });
+      assert.equal(writeParent(calls), null);
+    } finally {
+      restore();
+    }
+  });
+
+  it('free points → arrow stays top-level', async () => {
+    const { calls, restore } = installGeomSession({});
+    try {
+      await addArrow('board-1', { start: { x: 0, y: 0 }, end: { x: 100, y: 100 } });
+      assert.equal(writeParent(calls), null);
+    } finally {
+      restore();
+    }
+  });
+
+  it('explicit parentId wins over the both-ends rule', async () => {
+    const { calls, restore } = installGeomSession({
+      a: { x: 0, y: 0, width: 100, height: 100, parentId: 'frame-1', type: 'sticker' },
+      b: { x: 300, y: 0, width: 100, height: 100, parentId: 'frame-1', type: 'shape' },
+    });
+    try {
+      await addArrow('board-1', { start: { objectId: 'a' }, end: { objectId: 'b' }, parentId: 'explicit' });
+      assert.equal(writeParent(calls), 'explicit');
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// add_objects geometric auto-parenting (creation eval executed against mocked
+// window.ds — proves the in-batch ordering and both-ends rules end-to-end)
+// ---------------------------------------------------------------------------
+
+describe('add_objects geometric auto-parenting (mocked window.ds)', () => {
+  async function runBatch(items, { board = {} } = {}) {
+    const exprs = [];
+    const entries = Object.entries(board).map(([id, state]) => ({ id, state }));
+    const added = [];
+    let n = 0;
+    const mockWindow = {
+      crypto: { randomUUID: () => `mock-uuid-${++n}` },
+      ds: {
+        backendService: {
+          getCurrentState: () => entries.map((e) => ({ ...e })),
+          add: (fields, _flag, id) => added.push({ id, fields }),
+        },
+      },
+    };
+    const session = {
+      evaluate: async (expr) => {
+        exprs.push(expr);
+        // Execute the creation eval for real against the mocked window.ds —
+        // addObjects iterates its `created` result, so the fake must answer
+        // like the page would.
+        if (expr.includes('objs.add(fields, id)')) {
+          return new Function('window', 'return (' + expr + ')')(mockWindow);
+        }
+        if (expr.includes('yDocs.has(')) return true;
+        return { ok: true };
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    let result;
+    try {
+      result = await addObjects('board-1', items);
+    } finally {
+      browserManager.getSession = real;
+    }
+    assert.ok(exprs.some((e) => e.includes('objs.add(fields, id)')), 'creation evaluate must be captured');
+    return { result, added };
+  }
+
+  const frameItem = (x, y, label) => ({
+    type: 'frame',
+    x,
+    y,
+    width: 400,
+    height: 400,
+    extraFields: { labelText: label },
+  });
+
+  it('item created BEFORE the frame in the batch is not parented to it; later items are', async () => {
+    const { result, added } = await runBatch([
+      { type: 'sticker', x: 50, y: 50, text: 'before' },
+      frameItem(0, 0, 'F'),
+      { type: 'sticker', x: 50, y: 50, text: 'after' },
+    ]);
+    assert.equal(added.length, 3);
+    assert.equal(added[0].fields.parentId, null, 'the frame did not exist yet for the first sticker');
+    assert.equal(added[1].fields.type, 'frame');
+    assert.equal(added[1].fields.parentId, null, 'frames themselves are never auto-parented');
+    assert.equal(added[2].fields.parentId, added[1].id, 'a later sticker lands inside the batch frame');
+    assert.equal(result.created[2].parentId, added[1].id, 'response echoes the effective parentId');
+  });
+
+  it('smallest in-batch frame candidate wins (nested batch frames)', async () => {
+    const { added } = await runBatch([
+      { type: 'frame', x: 0, y: 0, width: 1000, height: 1000, extraFields: { labelText: 'big' } },
+      { type: 'frame', x: 100, y: 100, width: 200, height: 200, extraFields: { labelText: 'small' } },
+      { type: 'sticker', x: 150, y: 150, text: 'x' }, // center (246,246) inside both
+    ]);
+    assert.equal(added[2].fields.parentId, added[1].id, 'smaller frame wins');
+  });
+
+  it('explicit parentId beats auto; arrows follow the both-ends rule in-batch', async () => {
+    const { added } = await runBatch([
+      frameItem(0, 0, 'F1'),
+      frameItem(500, 0, 'F2'),
+      { type: 'shape', x: 50, y: 50 },                                              // inside F1
+      { type: 'shape', x: 550, y: 50 },                                             // inside F2
+      { type: 'shape', x: 60, y: 60, parentId: 'explicit-frame' },                  // explicit wins
+      { type: 'arrow', extraFields: { start: { ref: 2 }, end: { ref: 3 } } },       // cross-frame → null
+      { type: 'arrow', extraFields: { start: { ref: 2 }, end: { ref: 2 } } },       // same item → F1
+      { type: 'arrow', extraFields: { start: { x: 0, y: 0 }, end: { x: 10, y: 10 } } }, // free → null
+      { type: 'arrow', extraFields: { start: { ref: 2 }, end: { ref: 4 } }, parentId: 'explicit' },
+    ]);
+    const [f1, , s1, s2, , aCross, aSame, aFree, aExplicit] = added;
+    assert.equal(s1.fields.parentId, f1.id);
+    assert.equal(s2.fields.parentId, added[1].id, 'second shape lands in F2');
+    assert.equal(aCross.fields.parentId, null, 'cross-frame arrow stays top-level');
+    assert.equal(aSame.fields.parentId, f1.id, 'both ends in F1 → parented');
+    assert.equal(aFree.fields.parentId, null, 'free-point arrow stays top-level');
+    assert.equal(aExplicit.fields.parentId, 'explicit', 'explicit arrow parentId wins');
+  });
+
+  it('external arrow endpoints use the board owner info (both ends same frame)', async () => {
+    const { added } = await runBatch(
+      [
+        { type: 'sticker', x: 700, y: 700, text: 'loose' },
+        { type: 'arrow', extraFields: { start: { objectId: 'ext-a' }, end: { objectId: 'ext-b' } } },
+      ],
+      {
+        board: {
+          'board-frame': { type: 'frame', position: { x: 0, y: 0 }, width: 200, height: 200, zIndex: -1 },
+          'ext-a': { type: 'sticker', position: { x: 10, y: 10 }, width: 50, height: 50, parentId: 'board-frame' },
+          'ext-b': { type: 'shape', position: { x: 100, y: 100 }, width: 50, height: 50, parentId: 'board-frame' },
+        },
+      }
+    );
+    assert.equal(added[0].fields.parentId, null, 'sticker center is outside the board frame');
+    assert.equal(added[1].fields.parentId, 'board-frame', 'external owners in one frame → parented');
+  });
+
+  it('cross-frame EXTERNAL endpoints → arrow stays top-level', async () => {
+    const { added } = await runBatch(
+      [{ type: 'arrow', extraFields: { start: { objectId: 'ext-a' }, end: { objectId: 'ext-b' } } }],
+      {
+        board: {
+          'ext-a': { type: 'sticker', position: { x: 10, y: 10 }, width: 50, height: 50, parentId: 'frame-x' },
+          'ext-b': { type: 'shape', position: { x: 100, y: 100 }, width: 50, height: 50, parentId: 'frame-y' },
+        },
+      }
+    );
+    assert.equal(added[0].fields.parentId, null);
+  });
+
+  // 0.6.0 e2e regression: an in-batch arrow's auto-computed parentId (both
+  // ends resolving into the same frame) was once echoed in the tool response
+  // but dropped from the creation write (server-fresh parentId null). Pin
+  // BOTH halves: the created fields must carry the computed parentId, and the
+  // response echo must match exactly what was written.
+  it('in-batch arrow: computed parentId lands in the created fields AND the echo matches the write', async () => {
+    const { result, added } = await runBatch([
+      frameItem(0, 0, 'F'),
+      { type: 'shape', x: 50, y: 50 },                                          // inside F
+      { type: 'shape', x: 60, y: 60 },                                          // inside F
+      { type: 'arrow', extraFields: { start: { ref: 1 }, end: { ref: 2 } } },   // both ends in F → F
+    ]);
+    const [f, , , arrow] = added;
+    assert.equal(added.length, 4);
+    assert.equal(arrow.fields.type, 'arrow');
+    assert.equal(arrow.fields.parentId, f.id, 'the creation write payload must carry the auto-computed parentId');
+
+    const echoed = result.created.find((c) => c.id === arrow.id);
+    assert.ok(echoed, 'the arrow must appear in the response');
+    assert.equal(echoed.parentId, arrow.fields.parentId, 'response echo must match what was written');
+    for (const a of added) {
+      const e = result.created.find((c) => c.id === a.id);
+      assert.equal(e.parentId, a.fields.parentId ?? null, `echo must match write for ${a.fields.type}`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// moveObject geometric re-parenting (fake session)
+// ---------------------------------------------------------------------------
+
+describe('moveObject geometric re-parenting (fake session)', () => {
+  // Like installMoveSession, but the read phase also answers parentId /
+  // width / height / frames, and the write phase applies parentId patches
+  // and mirrors the page-side `reparented` response field.
+  function installReparentSession(objects) {
+    const calls = [];
+    const session = {
+      evaluate: async (expr) => {
+        calls.push(expr);
+        if (expr.includes('objs.list()')) {
+          const targetId = JSON.parse(expr.match(/const targetId = ("(?:[^"\\]|\\.)*");/)[1]);
+          const entries = Object.entries(objects).map(([id, state]) => ({ id, state }));
+          const self = entries.find((e) => e.id === targetId);
+          const children =
+            self && self.state.type === 'frame'
+              ? entries.filter((e) => e.id !== targetId && e.state.parentId === targetId)
+              : [];
+          const frames = entries
+            .filter((e) => e.id !== targetId && e.state.type === 'frame')
+            .map((e) => ({
+              id: e.id,
+              x: e.state.position.x,
+              y: e.state.position.y,
+              width: e.state.width,
+              height: e.state.height,
+              zIndex: e.state.zIndex ?? 0,
+            }));
+          return {
+            ok: true,
+            type: self ? self.state.type || null : null,
+            position: self ? self.state.position || null : null,
+            parentId: self && self.state.parentId != null ? self.state.parentId : null,
+            width: self && Number.isFinite(self.state.width) ? self.state.width : null,
+            height: self && Number.isFinite(self.state.height) ? self.state.height : null,
+            children: children.map((e) => ({ id: e.id, position: e.state.position || null })),
+            frames,
+          };
+        }
+        const m = expr.match(/const updates = (\[.*?\]);/s);
+        const updates = m ? JSON.parse(m[1]) : [];
+        for (const u of updates) {
+          objects[u.id] = { ...(objects[u.id] || {}), position: u.position };
+          if (Object.prototype.hasOwnProperty.call(u, 'parentId')) objects[u.id].parentId = u.parentId;
+        }
+        const rp = expr.match(/const rp = (.*?);/);
+        const response = { ok: true, movedChildren: updates.length - 1 };
+        if (rp && rp[1] !== 'null') response.reparented = JSON.parse(rp[1]);
+        return response;
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      calls,
+      objects,
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  const F1 = { type: 'frame', position: { x: 0, y: 0 }, width: 400, height: 400, zIndex: -1 };
+  const F2 = { type: 'frame', position: { x: 500, y: 0 }, width: 400, height: 400, zIndex: -2 };
+
+  // T27
+  it('moving into a frame attaches it (reparented null → frame)', async () => {
+    const objects = {
+      f1: { ...F1 },
+      s: { type: 'sticker', position: { x: 900, y: 900 }, width: 100, height: 100 },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 's', { x: 50, y: 50 }); // center (100,100) inside f1
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.reparented, { from: null, to: 'f1' });
+      assert.equal(objs.s.parentId, 'f1', 'parentId patched in the same transact');
+      assert.deepEqual(objs.s.position, { x: 50, y: 50 });
+    } finally {
+      restore();
+    }
+  });
+
+  it('moving out of the parent frame detaches (reparented frame → null)', async () => {
+    const objects = {
+      f1: { ...F1 },
+      s: { type: 'sticker', parentId: 'f1', position: { x: 10, y: 10 }, width: 100, height: 100 },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 's', { x: 1000, y: 1000 }); // center (1050,1050) outside
+      assert.deepEqual(result.reparented, { from: 'f1', to: null });
+      assert.equal(objs.s.parentId, null, 'parentId nulled in the same transact');
+    } finally {
+      restore();
+    }
+  });
+
+  it('moving from one frame into another re-attaches', async () => {
+    const objects = {
+      f1: { ...F1 },
+      f2: { ...F2 },
+      s: { type: 'sticker', parentId: 'f1', position: { x: 10, y: 10 }, width: 100, height: 100 },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 's', { x: 600, y: 50 }); // center (650,100) inside f2
+      assert.deepEqual(result.reparented, { from: 'f1', to: 'f2' });
+      assert.equal(objs.s.parentId, 'f2');
+    } finally {
+      restore();
+    }
+  });
+
+  it('moving within the current parent is a no-op (no reparented key)', async () => {
+    const objects = {
+      f1: { ...F1 },
+      s: { type: 'sticker', parentId: 'f1', position: { x: 10, y: 10 }, width: 100, height: 100 },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 's', { x: 100, y: 100 }); // center still inside f1
+      assert.equal('reparented' in result, false, 'no reparenting → no reparented field');
+      assert.equal(objs.s.parentId, 'f1', 'parentId unchanged');
+    } finally {
+      restore();
+    }
+  });
+
+  it('moving a frame shifts children but never re-parents them', async () => {
+    const objects = {
+      f1: { ...F1 },
+      child: { type: 'sticker', parentId: 'f1', position: { x: 10, y: 10 }, width: 100, height: 100 },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 'f1', { x: 100, y: 100 });
+      assert.equal(result.ok, true);
+      assert.equal('reparented' in result, false, 'frames skip re-parenting entirely');
+      assert.equal(objs.child.parentId, 'f1', 'children keep their parent');
+      assert.deepEqual(objs.child.position, { x: 110, y: 110 }, 'children shift by the same delta');
+    } finally {
+      restore();
+    }
+  });
+
+  it('arrows are never re-parented by a move (even out of their parent)', async () => {
+    const objects = {
+      f1: { ...F1 },
+      a: { type: 'arrow', parentId: 'f1', position: { x: 0, y: 0 } },
+    };
+    const { objects: objs, restore } = installReparentSession(objects);
+    try {
+      const result = await moveObject('board-1', 'a', { x: 2000, y: 2000 }); // far outside f1
+      assert.equal(result.ok, true);
+      assert.equal('reparented' in result, false, 'arrows skip re-parent logic entirely');
+      assert.equal(objs.a.parentId, 'f1', 'arrow keeps its parent even when moved far away');
+      assert.deepEqual(objs.a.position, { x: 2000, y: 2000 });
+    } finally {
+      restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getBoardContent: raw-Y overlay over the model-state dump (fake session)
+// ---------------------------------------------------------------------------
+//
+// ROOT CAUSE (v0.6.0): getBoardContent used to return yDoc.toJSON() as-is.
+// On live pages that dump reflects the APP'S MODEL state, which does not
+// ingest parentId-style fields written by MCP's add/patch paths (raw Y and
+// the server both carry the correct value — proven by reload reads). The
+// read now overlays a single-pass schema-aware raw-Y dump onto the model
+// dump: raw wins per field, everything else passes through unchanged.
+
+describe('getBoardContent raw-Y overlay (fake session)', () => {
+  const OID = 'aaaaaaa1-0000-4000-8000-000000000001';
+
+  /** Fake board session: answers the auth fetch and the content dump eval. */
+  function installContentSession(dump) {
+    const calls = [];
+    const session = {
+      evaluate: async (expr) => {
+        calls.push(expr);
+        if (expr.includes('social-auth-store')) {
+          return { __status: 200, __body: { id: 'me', name: 'Tester' } };
+        }
+        if (expr.includes('collectRawObjects')) return dump;
+        return {};
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      calls,
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  // Model state: parentId-style fields are NOT ingested on live pages, so the
+  // toJSON base lacks `parentId` while raw Y (and the server) carry it.
+  const modelBase = () => ({
+    documents: { 'doc-1': 'hello' },
+    objects: { [OID]: { type: 'sticker', position: { x: 1, y: 2 }, documentId: 'doc-1' } },
+    'task-card-statusesStore': { 't-1': { done: false } },
+    'delete-events-metaStore': { seq: 7 },
+  });
+
+  it('old schema (objectsMap): parentId missing in model toJSON is restored from raw Y', async () => {
+    const { restore } = installContentSession({
+      base: modelBase(),
+      schema: 'objectsMap',
+      objects: {
+        [OID]: { type: 'sticker', position: { x: 1, y: 2 }, documentId: 'doc-1', parentId: 'frame-1' },
+      },
+    });
+    try {
+      const { content } = await getBoardContent('raw-old-schema-board');
+      assert.equal(content.objects[OID].parentId, 'frame-1', 'raw parentId must win');
+      assert.equal(content.objects[OID].type, 'sticker', 'raw fields ride along');
+      // Non-object stores pass through EXACTLY as before.
+      assert.deepEqual(content.documents, { 'doc-1': 'hello' });
+      assert.deepEqual(content['task-card-statusesStore'], { 't-1': { done: false } });
+      assert.deepEqual(content['delete-events-metaStore'], { seq: 7 });
+    } finally {
+      restore();
+    }
+  });
+
+  it('new schema (yKeyValues): {key,val} kv entries fold and parentId wins over model state', async () => {
+    const { restore } = installContentSession({
+      base: modelBase(),
+      schema: 'yKeyValues',
+      objects: {
+        // The raw entry renders as an array of {key,val} pairs (dumpRawY shape).
+        [OID]: [
+          { key: 'type', val: 'sticker' },
+          { key: 'documentId', val: 'doc-1' },
+          { key: 'parentId', val: 'frame-2' },
+        ],
+      },
+    });
+    try {
+      const { content } = await getBoardContent('raw-kv-schema-board');
+      assert.equal(content.objects[OID].parentId, 'frame-2', 'folded kv parentId must win');
+      assert.equal(content.objects[OID].type, 'sticker');
+      assert.deepEqual(content.documents, { 'doc-1': 'hello' });
+      assert.deepEqual(content['task-card-statusesStore'], { 't-1': { done: false } });
+    } finally {
+      restore();
+    }
+  });
+
+  it('merges raw over base field-by-field (raw wins, base-only fields survive)', () => {
+    const merged = mergeRawObjects(
+      { objects: { o1: { type: 'sticker', stale: true } }, documents: {} },
+      { o1: { type: 'sticker', parentId: 'p1' } }
+    );
+    assert.equal(merged.objects.o1.parentId, 'p1');
+    assert.equal(merged.objects.o1.stale, true, 'base-only fields survive the overlay');
+  });
+
+  it('degrades to the model dump when raw objects are unavailable (no regression)', async () => {
+    const base = modelBase();
+    const { restore } = installContentSession({ base, schema: 'unknown', objects: {} });
+    try {
+      const { content } = await getBoardContent('raw-empty-board');
+      assert.deepEqual(content, base);
+    } finally {
+      restore();
+    }
+  });
+
+  it('caches the corrected content (second read hits the cache, no extra evaluates)', async () => {
+    const { calls, restore } = installContentSession({
+      base: modelBase(),
+      schema: 'objectsMap',
+      objects: { [OID]: { type: 'sticker', parentId: 'frame-9' } },
+    });
+    try {
+      const first = await getBoardContent('raw-cache-board');
+      const readsAfterFirst = calls.length;
+      const second = await getBoardContent('raw-cache-board');
+      assert.equal(calls.length, readsAfterFirst, 'second read must not evaluate again');
+      assert.deepEqual(second, first);
+      assert.equal(
+        second.content.objects[OID].parentId,
+        'frame-9',
+        'cached content keeps the raw-corrected parentId'
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('foldKvEntry: last kv pair wins; plain field objects pass through; null → null', () => {
+    assert.deepEqual(
+      foldKvEntry([{ key: 'a', val: 1 }, { key: 'b', val: 2 }, { key: 'a', val: 3 }]),
+      { a: 3, b: 2 }
+    );
+    assert.deepEqual(foldKvEntry({ a: 1 }), { a: 1 });
+    assert.equal(foldKvEntry(null), null);
+  });
+});
+
+// FAITHFUL MOCKS for collectRawObjects (v0.6.0 read-path fix): on live boards
+// each object entry is a CUSTOM Y type whose toJSON() is OVERRIDDEN by the app
+// to render the MODEL state — which LACKS fields written outside the model
+// (e.g. MCP-written parentId) — while the standard Y accessors (keys()/get()
+// on Y.Map, length/get(i) on Y.Array) are NOT overridden and expose the raw
+// storage. The mocks below reproduce exactly that split so the tests prove
+// per-key raw access rather than toJSON passthrough.
+
+/** Minimal Y.Map mock: raw accessors + default toJSON rendering all storage. */
+class MockYMap {
+  constructor(storage) {
+    this._storage = new Map(Object.entries(storage));
+  }
+  keys() {
+    return this._storage.keys();
+  }
+  get(k) {
+    return this._storage.get(k);
+  }
+  toJSON() {
+    return Object.fromEntries(this._storage);
+  }
+}
+
+/** rf-like old-schema entry: the app-model toJSON override OMITS parentId. */
+class RfLikeEntry extends MockYMap {
+  toJSON() {
+    const model = super.toJSON();
+    delete model.parentId; // simulate the app-model override
+    return model;
+  }
+}
+
+/** Y.Array-of-{key,val} mock (new schema): the model override OMITS parentId. */
+class MockKvEntry {
+  constructor(pairs) {
+    this._pairs = pairs;
+  }
+  get length() {
+    return this._pairs.length;
+  }
+  get(i) {
+    return this._pairs[i];
+  }
+  toJSON() {
+    return this._pairs.filter((p) => p.key !== 'parentId');
+  }
+}
+
+describe('collectRawObjects reads RAW Y accessors, not the model-overridden toJSON', () => {
+  const OID = 'aaaaaaa1-0000-4000-8000-000000000001';
+
+  /** Run collectRawObjects against a fake in-page `window.ds`. */
+  function withWindow(ds, fn) {
+    const had = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const prev = globalThis.window;
+    globalThis.window = { ds };
+    try {
+      return fn();
+    } finally {
+      if (had) globalThis.window = prev;
+      else delete globalThis.window;
+    }
+  }
+
+  const oldSchemaDs = (entry) => ({
+    backendService: {
+      yThrottleBackend: {
+        backend: { objectsMap: { keys: () => [OID], get: () => entry } },
+      },
+    },
+  });
+
+  it('old schema: per-key keys()/get() restore parentId even though toJSON omits it', () => {
+    const entry = new RfLikeEntry({ type: 'sticker', documentId: 'doc-1', parentId: 'frame-1' });
+    assert.equal(entry.toJSON().parentId, undefined, 'mock override hides parentId from toJSON');
+    const { schema, objects } = withWindow(oldSchemaDs(entry), () =>
+      collectRawObjects({ objects: {} })
+    );
+    assert.equal(schema, 'objectsMap');
+    assert.equal(objects[OID].parentId, 'frame-1', 'parentId must come from raw get(), not toJSON()');
+    assert.equal(objects[OID].type, 'sticker');
+    assert.equal(objects[OID].documentId, 'doc-1');
+  });
+
+  it('old schema: per-key guard skips a throwing get(); sibling keys still read', () => {
+    class PartiallyBrokenEntry extends MockYMap {
+      get(k) {
+        if (k === 'broken') throw new Error('boom');
+        return super.get(k);
+      }
+    }
+    const entry = new PartiallyBrokenEntry({ type: 'sticker', broken: 'x', parentId: 'frame-2' });
+    const { objects } = withWindow(oldSchemaDs(entry), () => collectRawObjects({ objects: {} }));
+    assert.equal(objects[OID].parentId, 'frame-2');
+    assert.equal(objects[OID].type, 'sticker');
+    assert.equal('broken' in objects[OID], false, 'unreadable key is skipped');
+  });
+
+  it('old schema: plain-object entry (no Y accessors) keeps the JSON-path fallback', () => {
+    const { objects } = withWindow(
+      oldSchemaDs({ type: 'sticker', parentId: 'frame-3' }),
+      () => collectRawObjects({ objects: {} })
+    );
+    assert.deepEqual(objects[OID], { type: 'sticker', parentId: 'frame-3' });
+  });
+
+  it('new schema: raw length/get(i) pairs fold last-wins even though toJSON omits parentId', () => {
+    const entry = new MockKvEntry([
+      { key: 'type', val: 'sticker' },
+      { key: 'parentId', val: 'frame-1' },
+      { key: 'parentId', val: 'frame-2' }, // the KV facade pushes a fresh pair on rewrite
+    ]);
+    assert.equal(
+      entry.toJSON().some((p) => p.key === 'parentId'),
+      false,
+      'mock override hides parentId from toJSON'
+    );
+    const ds = {
+      backendService: { yKeyValues: { keys: () => [OID], get: () => entry } },
+    };
+    const { schema, objects } = withWindow(ds, () => collectRawObjects({ objects: {} }));
+    assert.equal(schema, 'yKeyValues');
+    assert.equal(objects[OID].parentId, 'frame-2', 'last raw pair wins (fold last-wins)');
+    assert.equal(objects[OID].type, 'sticker');
   });
 });

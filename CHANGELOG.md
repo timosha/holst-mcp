@@ -4,6 +4,49 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-10-08
+
+### Added
+- **Geometric auto-parenting on creation.** When no explicit `parentId` is
+  passed, `add_sticker`, `add_shape`, `add_simple_text`, `add_stamp` and every
+  non-frame `add_objects` item attach to the smallest frame containing the
+  object's center (ties on equal area break by higher `zIndex`; explicit
+  `parentId` always wins). The lookup happens in the same page evaluate as the
+  creation — one round-trip, no extra sync waits. Frames themselves are never
+  auto-parented (they stay top-level).
+- **Arrow auto-parenting: both-ends rule.** `add_arrow` (and arrow items in
+  `add_objects`) attach to a frame only when BOTH endpoints resolve to
+  objects that belong to the same frame (`frameOf(o)` = the object's
+  `parentId`, or the object itself when it is a frame). Cross-frame and
+  free-point arrows stay top-level. In `add_objects` an in-batch endpoint
+  uses the referenced item's computed `parentId` / own frame-ness.
+- **`add_objects` sees frames created earlier in the same batch.** Frame
+  candidates for an item are the board's frames plus frames from earlier
+  items of the batch — an item created before a frame in the batch is never
+  parented to it. Created items echo the effective `parentId` in the
+  response.
+- **`move_object` re-parents on move.** Non-frame, non-arrow targets attach
+  to the smallest frame containing their NEW center, and detach
+  (`parentId = null`) when the new center leaves the current parent frame's
+  bounds; moving within the same parent changes nothing. The `parentId`
+  patch rides in the same single direct-Y transact as the position. The
+  response adds `reparented: { from, to }` — present only when the binding
+  changed. Frame moves keep the children-delta behavior and never re-parent
+  the children; arrows are never re-parented by a move.
+- Tool descriptions document the auto-parenting rules (creation: smallest
+  containing frame / arrows both-ends; move: attach on entering, detach on
+  leaving).
+
+### Fixed
+- **`get_board_content` now reads objects from raw Yjs state, not the app's
+  live model.** The model does not ingest `parentId` written outside the app
+  (raw Y and the server carry the correct value), so freshly created or
+  re-parented objects were misreported as top-level until a page reload.
+  `get_board_content` (and `get_board_summary` / text search built on it)
+  now overlays schema-aware raw reads (old schema: `objectsMap` field maps
+  via per-key access; new schema: `yKeyValues` `{key,val}` folds) onto the
+  model dump — read-back matches server truth immediately.
+
 ## [0.5.0] - 2026-10-06
 
 ### Added

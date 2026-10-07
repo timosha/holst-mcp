@@ -28,7 +28,7 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 | `holst_add_sticker` | sticker | Yellow sticker, 192x192 |
 | `holst_add_shape` | shape | A shape with text: square, ellipse, roundedRectangle, basic-star, etc. |
 | `holst_add_simple_text` | simple-text | A plain text label without a background |
-| `holst_add_arrow` | arrow | An arrow between points or objects |
+| `holst_add_arrow` | arrow | An arrow between points or objects. Auto-attaches to a frame only when both endpoints land in the same frame |
 | `holst_add_frame` | frame | A large labeled container, placed under the content. Objects with `parentId` set to the frame's id belong to it and move together with it |
 | `holst_add_stamp` | stamp | An emoji / stamp, 60x60 |
 
@@ -42,12 +42,16 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 > and every `add_objects` item accept an optional `parentId` — the id of an existing
 > frame (or `{ "ref": <index> }` for an earlier item of the same batch). The object
 > belongs to that frame and moves together with it when the frame is dragged.
+> When `parentId` is omitted, the object is auto-parented geometrically: it attaches
+> to the smallest frame containing its center (arrows attach only when both endpoints
+> land in the same frame; frames themselves are never auto-parented). In `add_objects`
+> frames created earlier in the same batch already count as candidates.
 
 ### Editing
 | Tool | Description |
 |---|---|
 | `holst_update_text` | Overwrite text in a sticker / shape / simple-text |
-| `holst_move_object` | Move an object. Moving a frame also moves the objects inside it (same delta) |
+| `holst_move_object` | Move an object. Moving a frame also moves the objects inside it (same delta). Non-frame moves re-parent: entering a frame attaches the object to the smallest containing frame, leaving the parent frame detaches it (`reparented: { from, to }` in the response when the binding changes) |
 | `holst_resize_object` | Resize a shape/sticker |
 | `holst_set_color` | Set fillColor / strokeColor |
 | `holst_delete_object` | Delete an object |
@@ -241,10 +245,12 @@ Returns:
 }
 ```
 
-Returns `{ ok: true, id, documentId }`.
+Returns `{ ok: true, id, documentId, parentId }`.
 
 Optional `parentId` — the id of an existing frame: the sticker belongs to that frame
-and moves together with it when the frame is dragged.
+and moves together with it when the frame is dragged. When omitted, the sticker is
+auto-parented to the smallest frame containing its center (top-level when none does);
+the response echoes the effective `parentId`.
 
 ### `holst_add_objects`
 Bulk creation of objects in a single round-trip. ~10-20x faster than N separate
@@ -274,7 +280,11 @@ Each `items` element:
 - `text` (optional) — text for text-bearing objects (sticker/shape/simple-text)
 - `parentId` (optional) — parent frame: a frame id (string) or `{ "ref": <index into items> }`
   referencing an earlier item of the same batch (e.g. a frame created just above). The object
-  belongs to the frame and moves together with it.
+  belongs to the frame and moves together with it. When omitted, the object is auto-parented
+  to the smallest frame containing its center — candidates are the board's frames plus frames
+  from earlier items of the batch; frames themselves are never auto-parented; arrows attach
+  only when both endpoints land in the same frame. Created items echo the effective
+  `parentId` in the response.
 - `extraFields` (optional) — type-specific fields: `shapeType`, `fillColor`, `strokeColor`,
   `strokeWidth`, `fixedSize` for shape; `labelText`, `fillColor` for frame; `arrowType`,
   `start`, `end` for arrow, etc.
