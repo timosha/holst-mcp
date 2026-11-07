@@ -1,10 +1,15 @@
 // Holst-specific helpers: open Chromium session, run /gapi/* with bearer, dump yDoc, etc.
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, readlinkSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { browserManager } from './cdp.js';
+import { getHolstConfig } from './config.js';
+import { getPolicy } from './policy.js';
 import {
   createBoardCache,
+  createGapiCache,
   buildBoardSummary,
   searchInBoardContent,
   resolveArrow,
@@ -13,6 +18,12 @@ import {
 // -- board content cache ----------------------------------------------------
 
 const boardCache = createBoardCache();
+
+// gapi GET cache: keyed by token hash + endpoint URL, so a relogin token never
+// reads another token's entries; the whole cache is also cleared on token change.
+
+const gapiCache = createGapiCache(getHolstConfig().gapiCacheTtlMs);
+let gapiLastTokenHash = null;
 
 /**
  * Snippet injected into page eval strings to provide a unified API for board object
@@ -114,6 +125,38 @@ const OBJECTS_HELPER = `
 `;
 
 /**
+ * In-page removal primitive shared by deleteObject and deleteObjects (injected
+ * into evals via DELETE_HELPER). Must go through backendService.remove:
+ * objectsService.update/remove are silent no-ops for objects created via raw
+ * backendService.add (ds.getState(id) is undefined), so the app-level service
+ * path cannot be used. Mirrors deleteObject's cascade cleanup: the object's
+ * document is deleted from the 'documents' Y.Map alongside the object.
+ * Returns { id, status: 'deleted', removedDocument } or
+ * { id, status: 'alreadyGone' } when the id is absent from current object
+ * storage (already deleted or cascade-removed).
+ */
+function removeObjectInPage(objs, yDocs, id) {
+  let present = false;
+  for (const { id: oid } of objs.list()) {
+    if (oid === id) {
+      present = true;
+      break;
+    }
+  }
+  if (!present) return { id, status: 'alreadyGone' };
+  const docId = objs.getDocId(id);
+  objs.remove(id);
+  if (docId) yDocs.delete(docId);
+  return { id, status: 'deleted', removedDocument: docId || null };
+}
+
+// Page snippet injecting the shared removal primitive (same pattern as
+// FRAME_PICK_HELPERS — one implementation, used in-page).
+const DELETE_HELPER = `
+  const removeObjectInPage = ${removeObjectInPage.toString()};
+`;
+
+/**
  * Snippet injected into the write evaluations of moveObject / resizeObject /
  * setColor.
  *
@@ -192,6 +235,224 @@ const PATCH_HELPER = `
     return { ok: missing.length === 0, schema, applied, missing };
   }
 `;
+
+/**
+ * RCA doctrine (Phase 5.1): the native path (objectsService.update →
+ * dataService.update) is an OPTIMIZATION — it is the only field write that
+ * also updates the app model (window.ds.getState), so the canvas repaints.
+ * Direct-Y is the GUARANTEE — any field that does not converge through the
+ * native path within the poll window MUST be rewritten by the direct-Y
+ * transact, and objects that are not alive (ds.getState(id) undefined —
+ * everything created via the legacy backendService.add path, incl. addObjects
+ * batches and arrows) go straight to direct-Y.
+ *
+ * nativeUpdateOrPatchInPage(updates, timeoutMs), updates = [{ id, patch }]:
+ *   - alive && objectsService.update available → svc.update(id, patch), then
+ *     poll (≤ timeoutMs, default 1500ms) until every patched key reads back
+ *     from the raw yObj storage (the same dual-schema sources PATCH_HELPER
+ *     writes);
+ *   - everything not converged (not alive / svc threw / poll expired — for
+ *     native results only the still-mismatched keys) is rewritten by
+ *     applyDirectPatches in ONE WITHOUT_HISTORY transact.
+ * Returns { ok, results: [{ id, native, converged, keys?, fields?, schema?,
+ * missing?, error? }] }; `ok` is false when an id is absent from raw storage
+ * entirely (neither alive nor in yKeyValues/objectsMap).
+ */
+const NATIVE_UPDATE_HELPER = `
+  async function nativeUpdateOrPatchInPage(updates, timeoutMs) {
+    const ds = window.ds;
+    const app = ds && ds.store && ds.store.objectBuilder &&
+      typeof ds.store.objectBuilder.getApp === 'function'
+      ? ds.store.objectBuilder.getApp()
+      : null;
+    const objectsService =
+      app && app.objectsService && typeof app.objectsService.update === 'function' ? app.objectsService : null;
+    const hasGetState = typeof (ds && ds.getState) === 'function';
+    const aliveOf = (id) => {
+      try { return hasGetState && !!ds.getState(id); } catch (e) { return false; }
+    };
+    const readField = (id, k) => {
+      const bs = ds && ds.backendService;
+      if (bs && bs.yKeyValues && typeof bs.yKeyValues.get === 'function') {
+        const ent = bs.yKeyValues.get(id);
+        if (ent && typeof ent.length === 'number' && typeof ent.get === 'function') {
+          for (let i = ent.length - 1; i >= 0; i--) {
+            let p = null;
+            try { p = ent.get(i); } catch (e) { p = null; }
+            if (p && p.key === k) return p.val;
+          }
+          return undefined;
+        }
+        if (ent && typeof ent.toJSON === 'function') {
+          try { const o = ent.toJSON(); return o ? o[k] : undefined; } catch (e) { return undefined; }
+        }
+        return ent ? ent[k] : undefined;
+      }
+      const tb = bs && bs.yThrottleBackend;
+      const om = tb && tb.backend && tb.backend.objectsMap;
+      if (om && typeof om.get === 'function') {
+        const ent = om.get(id);
+        if (ent && typeof ent.get === 'function') {
+          try { return ent.get(k); } catch (e) { return undefined; }
+        }
+        return ent ? ent[k] : undefined;
+      }
+      return undefined;
+    };
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const results = [];
+    for (const u of updates) {
+      if (objectsService && aliveOf(u.id)) {
+        try {
+          objectsService.update(u.id, u.patch);
+          results.push({ id: u.id, native: true, converged: false, keys: Object.keys(u.patch) });
+        } catch (e) {
+          results.push({ id: u.id, native: false, converged: false, error: String(e) });
+        }
+      } else {
+        results.push({ id: u.id, native: false, converged: false });
+      }
+    }
+    const patchesById = new Map(updates.map((u) => [u.id, u.patch]));
+    const deadline = Date.now() + (typeof timeoutMs === 'number' ? timeoutMs : 1500);
+    for (;;) {
+      let pending = false;
+      for (const r of results) {
+        if (!r.native || r.converged) continue;
+        const patch = patchesById.get(r.id);
+        let ok = true;
+        for (const k of r.keys) {
+          if (!same(readField(r.id, k), patch[k])) { ok = false; break; }
+        }
+        if (ok) r.converged = true;
+        else pending = true;
+      }
+      if (!pending || Date.now() >= deadline) break;
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    const fb = [];
+    for (const r of results) {
+      if (r.converged) continue;
+      const patch = patchesById.get(r.id);
+      const missingKeys = r.native
+        ? (r.keys || []).filter((k) => !same(readField(r.id, k), patch[k]))
+        : Object.keys(patch);
+      if (!missingKeys.length) { r.converged = true; continue; }
+      const sub = {};
+      for (const k of missingKeys) sub[k] = patch[k];
+      fb.push({ id: r.id, patch: sub });
+    }
+    if (fb.length) {
+      const wr = applyDirectPatches(fb);
+      const appliedOf = {};
+      for (const a of wr.applied) appliedOf[a.id] = a.fields;
+      for (const r of results) {
+        if (r.converged) continue;
+        if (appliedOf[r.id]) {
+          r.fields = appliedOf[r.id];
+          r.schema = wr.schema;
+          r.converged = true;
+          r.native = false;
+        } else {
+          r.missing = true;
+        }
+      }
+    }
+    return { ok: results.every((r) => !r.missing), results };
+  }
+`;
+
+const SVC_READBACK_HELPER = `
+  function svcZIndexReadback(svc, newId) {
+    let z = null;
+    try {
+      const st = svc && typeof svc.get === 'function' ? svc.get(newId) : null;
+      if (st && typeof st === 'object' && typeof st.zIndex === 'number') z = st.zIndex;
+    } catch (e) { z = null; }
+    if (z == null && typeof window.ds.getState === 'function') {
+      try {
+        const st = window.ds.getState(newId);
+        if (st && typeof st === 'object' && typeof st.zIndex === 'number') z = st.zIndex;
+      } catch (e) { z = null; }
+    }
+    return z;
+  }
+`;
+
+export function patchNeedsDirectY(patch) {
+  return (
+    patch != null &&
+    typeof patch === 'object' &&
+    Object.prototype.hasOwnProperty.call(patch, 'parentId')
+  );
+}
+
+/**
+ * ONE-eval native-first write: svc.update for alive objects, dual-schema
+ * convergence poll, direct-Y transact fallback for anything not converged.
+ * Callers follow with awaitPatchSynced (covers both the native debounce and
+ * the fallback transact).
+ */
+export async function nativeUpdateOrPatch(session, updates, { convergeTimeoutMs = 1500 } = {}) {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    throw new Error('nativeUpdateOrPatch: updates must be a non-empty array of { id, patch }');
+  }
+  const res = await session.evaluate(
+    `(async () => {
+      ${PATCH_HELPER}
+      ${NATIVE_UPDATE_HELPER}
+      try {
+        return await nativeUpdateOrPatchInPage(${JSON.stringify(updates)}, ${JSON.stringify(convergeTimeoutMs)});
+      } catch (e) { return { __error: String(e), stack: e.stack }; }
+    })()`,
+    { awaitPromise: true }
+  );
+  if (res?.__error) throw new Error(res.__error + (res.stack ? '\n' + res.stack : ''));
+  const native = res.results.length > 0 && res.results.every((r) => r.native && r.converged);
+  const converged = res.results.every((r) => r.converged);
+  const missing = res.results.find((r) => r.missing);
+  return { ...res, native, converged, missingId: missing ? missing.id : null };
+}
+
+async function directPatchSingle(session, objectId, patch) {
+  const result = await session.evaluate(
+    `(() => {
+      ${PATCH_HELPER}
+      try {
+        const r = applyDirectPatches([{ id: ${JSON.stringify(objectId)}, patch: ${JSON.stringify(patch)} }]);
+        if (r.missing.length) return { __error: 'object not found: ' + r.missing[0] };
+        return { ok: true, id: ${JSON.stringify(objectId)}, schema: r.schema, appliedCount: r.applied.length };
+      } catch (e) { return { __error: String(e), stack: e.stack }; }
+    })()`
+  );
+  if (result?.__error) throw new Error(result.__error);
+  if (result?.appliedCount > 0) await awaitPatchSynced(session);
+  return result;
+}
+
+async function ensureNativeZIndex(session, result) {
+  if (!result || !result.native || Number.isFinite(result.zIndex)) return result;
+  const deadline = Date.now() + 1000;
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 50));
+    const z = await session
+      .evaluate(
+        `(() => {
+          ${SVC_READBACK_HELPER}
+          try {
+            const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+            return svcZIndexReadback(svc, ${JSON.stringify(result.id)});
+          } catch (e) { return null; }
+        })()`
+      )
+      .catch(() => null);
+    if (Number.isFinite(z)) {
+      result.zIndex = z;
+      return result;
+    }
+    if (Date.now() >= deadline) return result;
+  }
+}
 
 // -- geometric auto-parenting (frames) ----------------------------------------
 
@@ -425,6 +686,118 @@ async function awaitPatchSynced(session) {
 }
 
 /**
+ * Validate `runs` — styled text fragments for the text tools. Array 1..50;
+ * each item an object with a non-empty `text` string (≤ 2000 chars total
+ * across runs); optional `color` must match #RRGGBB; optional boolean marks
+ * bold/italic/underline/strikethrough. Exported for unit tests.
+ */
+export function validateRuns(runs) {
+  if (!Array.isArray(runs)) {
+    throw new Error(`runs must be an array, got ${typeof runs}`);
+  }
+  if (runs.length < 1 || runs.length > 50) {
+    throw new Error(`runs must contain between 1 and 50 items, got ${runs.length}`);
+  }
+  let total = 0;
+  for (const run of runs) {
+    if (!run || typeof run !== 'object' || Array.isArray(run)) {
+      throw new Error('each run must be an object with a text field');
+    }
+    if (typeof run.text !== 'string' || run.text.length === 0) {
+      throw new Error('run text must be a non-empty string');
+    }
+    total += run.text.length;
+    if (run.color != null && !/^#[0-9a-fA-F]{6}$/.test(run.color)) {
+      throw new Error('run color must be #RRGGBB');
+    }
+    for (const mark of ['bold', 'italic', 'underline', 'strikethrough']) {
+      if (run[mark] != null && typeof run[mark] !== 'boolean') {
+        throw new Error(`run ${mark} must be a boolean`);
+      }
+    }
+  }
+  if (total > 2000) {
+    throw new Error(`total text across runs is limited to 2000 characters, got ${total}`);
+  }
+  return runs;
+}
+
+/**
+ * Map runs to Slate leaf nodes 1:1 (no adjacent-run merging): boolean marks
+ * become `true`, color becomes INTEGER 0xRRGGBB — the app's Slate leaves
+ * store integers, not strings. Exported for unit tests.
+ */
+export function runsToSlateNodes(runs) {
+  return runs.map((run) => {
+    const node = { text: run.text };
+    if (run.bold) node.bold = true;
+    if (run.italic) node.italic = true;
+    if (run.underline) node.underline = true;
+    if (run.strikethrough) node.strikethrough = true;
+    if (run.color) node.color = parseInt(run.color.slice(1), 16);
+    return node;
+  });
+}
+
+/**
+ * Shared text/runs guard for the text tools: the two input forms are
+ * mutually exclusive and runs are validated.
+ */
+function splitTextAndRuns(text, runs) {
+  const hasText = text != null && text !== '';
+  if (runs != null && hasText) {
+    throw new Error('provide either text or runs, not both');
+  }
+  if (runs != null) {
+    validateRuns(runs);
+    return { text: null, runs };
+  }
+  return { text: hasText ? text : null, runs: null };
+}
+
+/**
+ * Write Slate leaf nodes into a document by docId via
+ * singleDocumentStore.createFromJSON(docId, { children: <JSON string> }).
+ * RCA: createFromString() is the HTML path and drops leaf colors — only the
+ * direct-Slate path preserves styled leaves (bold / integer 0xRRGGBB color).
+ * RCA (live probe 2026-10-28): the store's isValidJsonState guard SILENTLY
+ * drops flat leaf arrays — the children JSON must be the app-shaped value
+ * (wrapper → paragraph → leaves), then the leaves themselves carry the marks.
+ * createFromJSON works on a freshly created object's documentId WITHOUT the
+ * documents-map entry existing. It INSERTS, so replace mirrors
+ * setDocumentText: delete the document entry first, then write.
+ */
+async function setDocumentRuns(session, docId, nodes, { replace = false } = {}) {
+  if (replace) {
+    await session.evaluate(
+      `(() => {
+        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+        yDocs.delete(${JSON.stringify(docId)});
+      })()`
+    );
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  const value = [
+    {
+      type: 'wrapper',
+      key: randomUUID(),
+      children: [{ type: 'paragraph', key: randomUUID(), children: nodes }],
+    },
+  ];
+  const result = await session.evaluate(
+    `(() => {
+      try {
+        const sds = window.ds.store.objectBuilder.singleDocumentStore;
+        sds.createFromJSON(${JSON.stringify(docId)}, { children: ${JSON.stringify(JSON.stringify(value))} });
+        return { ok: true };
+      } catch (e) { return { __error: String(e), stack: e.stack }; }
+    })()`
+  );
+  if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
+  return result;
+}
+
+/**
  * Set text on a document by documentId.
  *
  * Uses Holst's singleDocumentStore.createFromString() — the same API the
@@ -509,6 +882,37 @@ async function gapiInPage(session, url) {
   return v?.__body;
 }
 
+async function gapiTokenHashInPage(session) {  const v = await session.evaluate(
+    `(() => {
+      try {
+        const auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
+        const token = auth.token;
+        if (!token) return { __error: "Holst is not authenticated: no token in localStorage['social-auth-store'].token" };
+        let h = 5381;
+        for (let i = 0; i < token.length; i++) h = ((h << 5) + h + token.charCodeAt(i)) | 0;
+        return { __hash: token.length + ':' + (h >>> 0).toString(36) };
+      } catch (e) {
+        return { __error: 'invalid JSON in localStorage[social-auth-store]' };
+      }
+    })()`
+  );
+  if (v && v.__error) throw new Error(v.__error);
+  return v.__hash;
+}
+
+async function cachedGapiGet(session, url) {
+  const tokenHash = await gapiTokenHashInPage(session);
+  if (tokenHash !== gapiLastTokenHash) {
+    gapiCache.clear();
+    gapiLastTokenHash = tokenHash;
+  }
+  const hit = gapiCache.get(url, tokenHash);
+  if (hit !== null) return hit;
+  const body = await gapiInPage(session, url);
+  gapiCache.set(url, tokenHash, body);
+  return body;
+}
+
 /**
  * Open the requested board in the persistent Chromium profile and wait for Yjs.
  */
@@ -552,13 +956,13 @@ async function fetchRectMap(session, ids) {
 export async function listBoards() {
   const session = await browserManager.getSession();
   try {
-    const me = await gapiInPage(session, '/gapi/current_user');
+    const me = await cachedGapiGet(session, '/gapi/current_user');
     const workspaces = me?.workspaces || [];
-    const recent = await gapiInPage(session, '/gapi/recent/channels').catch(() => []);
+    const recent = await cachedGapiGet(session, '/gapi/recent/channels').catch(() => []);
     const trees = [];
     for (const ws of workspaces) {
       try {
-        const tree = await gapiInPage(session, `/gapi/workspace/${ws.id}/tree`);
+        const tree = await cachedGapiGet(session, `/gapi/workspace/${ws.id}/tree`);
         trees.push({ workspace: { id: ws.id, name: ws.name }, tree });
       } catch (e) {
         trees.push({ workspace: { id: ws.id, name: ws.name }, error: String(e) });
@@ -830,6 +1234,217 @@ export function mergeRawObjects(base, rawObjects) {
   return content;
 }
 
+// -- token-economy shaping (Phase 2) ------------------------------------------
+//
+// Pure Node-side transformers over the MERGED dump structure (the `content`
+// object getBoardContent returns). The composition applied by getBoardContent:
+//   stripAuditStores → dropOrphanDocuments → (toPositionsOnly | filterObjectsByBbox)
+// (filterObjectsByBbox re-drops orphan documents itself, so a bbox filter over
+// a positionsOnly shape stays consistent).
+
+const AUDIT_STORE_KEY = 'delete-events-metaStore';
+
+// -- coordinate bounds (v0.16.0 hardening) ------------------------------------
+//
+// ONE essential note: every board-space coordinate accepted by write tools is
+// bounded to ±10000000 INCLUSIVE (and relativePoint to [0..1]) by these pure
+// validators, applied Node-side BEFORE any page eval / session work so a
+// rejected call can never produce partial writes. Mirrors upstream #62/#68/#69.
+
+export function assertCoord(n, name) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < -10000000 || n > 10000000) {
+    throw new Error(`${name} must be a finite number within ±10000000, got ${String(n)}`);
+  }
+  return n;
+}
+
+export function assertRelativePoint(p, name) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) {
+    throw new Error(`${name} must be an object { x, y }, got ${JSON.stringify(p)}`);
+  }
+  for (const k of ['x', 'y']) {
+    const v = p[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) {
+      throw new Error(`${name}.${k} must be a finite number within [0..1], got ${String(v)}`);
+    }
+  }
+  return p;
+}
+
+export function assertMidwayControl(item, index, kind) {
+  const at = `${kind}MidwayControls[${index}]`;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new Error(`${at} must be an object`);
+  }
+  if (kind === 'midway') {
+    assertCoord(item.x, `${at}.x`);
+    assertCoord(item.y, `${at}.y`);
+    return item;
+  }
+  if (kind === 'elbow') {
+    const hasX = item.x != null;
+    const hasY = item.y != null;
+    if (hasX === hasY) {
+      throw new Error(`${at} must have exactly one of x or y`);
+    }
+    const v = assertCoord(Number(hasX ? item.x : item.y), `${at}.${hasX ? 'x' : 'y'}`);
+    return hasX ? { x: v, y: null } : { x: null, y: v };
+  }
+  throw new Error(`assertMidwayControl: kind must be "midway" or "elbow", got ${JSON.stringify(kind)}`);
+}
+
+function assertArrowEndpoint(ep, name) {
+  if (ep == null || typeof ep !== 'object') return;
+  if (ep.objectId != null) {
+    if (ep.relativePoint != null) assertRelativePoint(ep.relativePoint, `${name}.relativePoint`);
+    return;
+  }
+  if (ep.point && typeof ep.point === 'object') {
+    if (ep.point.x != null) assertCoord(Number(ep.point.x), `${name}.point.x`);
+    if (ep.point.y != null) assertCoord(Number(ep.point.y), `${name}.point.y`);
+    if (ep.relativePoint != null) assertRelativePoint(ep.relativePoint, `${name}.relativePoint`);
+    return;
+  }
+  if (ep.x != null) assertCoord(Number(ep.x), `${name}.x`);
+  if (ep.y != null) assertCoord(Number(ep.y), `${name}.y`);
+}
+
+export function validateBbox(bbox) {
+  if (!bbox || typeof bbox !== 'object' || Array.isArray(bbox)) {
+    throw new Error('bbox must be an object { x1, y1, x2, y2 }');
+  }
+  for (const k of ['x1', 'y1', 'x2', 'y2']) {
+    if (!Number.isFinite(bbox[k])) {
+      throw new Error(`bbox.${k} must be a finite number, got ${JSON.stringify(bbox[k])}`);
+    }
+  }
+  for (const k of ['x1', 'y1', 'x2', 'y2']) assertCoord(bbox[k], `bbox.${k}`);
+  if (bbox.x2 <= bbox.x1) throw new Error(`bbox.x2 must be > bbox.x1, got x1=${bbox.x1} x2=${bbox.x2}`);
+  if (bbox.y2 <= bbox.y1) throw new Error(`bbox.y2 must be > bbox.y1, got y1=${bbox.y1} y2=${bbox.y2}`);
+  return bbox;
+}
+
+export function stripAuditStores(dump, { includeDeleteEvents = false } = {}) {
+  if (includeDeleteEvents || !dump || typeof dump !== 'object') return dump;
+  if (!Object.prototype.hasOwnProperty.call(dump, AUDIT_STORE_KEY)) return dump;
+  const out = { ...dump };
+  delete out[AUDIT_STORE_KEY];
+  return out;
+}
+
+export function dropOrphanDocuments(dump) {
+  if (!dump || typeof dump !== 'object') return dump;
+  const documents = dump.documents;
+  if (!documents || typeof documents !== 'object') return dump;
+  const referenced = new Set();
+  const objects = dump.objects;
+  if (objects && typeof objects === 'object') {
+    for (const id of Object.keys(objects)) {
+      const o = objects[id];
+      if (o && typeof o === 'object' && typeof o.documentId === 'string' && o.documentId) {
+        referenced.add(o.documentId);
+      }
+    }
+  }
+  const kept = {};
+  let changed = false;
+  for (const docId of Object.keys(documents)) {
+    if (referenced.has(docId)) kept[docId] = documents[docId];
+    else changed = true;
+  }
+  if (!changed) return dump;
+  return { ...dump, documents: kept };
+}
+
+function arrowEndpointBounds(o) {
+  const sp = o.start && typeof o.start === 'object' ? o.start.point : null;
+  const ep = o.end && typeof o.end === 'object' ? o.end.point : null;
+  if (
+    sp && ep &&
+    Number.isFinite(sp.x) && Number.isFinite(sp.y) &&
+    Number.isFinite(ep.x) && Number.isFinite(ep.y)
+  ) {
+    return {
+      x1: Math.min(sp.x, ep.x),
+      y1: Math.min(sp.y, ep.y),
+      x2: Math.max(sp.x, ep.x),
+      y2: Math.max(sp.y, ep.y),
+    };
+  }
+  return null;
+}
+
+// Arrow representation decision (positionsOnly): an arrow's real geometry
+// lives in start.point/end.point (position is the {0,0} trap), so the shape
+// carries the endpoint bounding box — position {x: minX, y: minY} and
+// width/height = max-min — keeping every object locatable by plain rect math.
+export function toPositionsOnly(dump) {
+  if (!dump || typeof dump !== 'object') return dump;
+  const objects = dump.objects && typeof dump.objects === 'object' ? dump.objects : {};
+  const out = {};
+  for (const id of Object.keys(objects)) {
+    const o = objects[id];
+    if (!o || typeof o !== 'object') continue;
+    const shaped = { id, type: o.type };
+    const bb = o.type === 'arrow' ? arrowEndpointBounds(o) : null;
+    if (bb) {
+      shaped.position = { x: bb.x1, y: bb.y1 };
+      shaped.width = bb.x2 - bb.x1;
+      shaped.height = bb.y2 - bb.y1;
+    } else {
+      shaped.position = o.position;
+      if (o.width !== undefined) shaped.width = o.width;
+      if (o.height !== undefined) shaped.height = o.height;
+    }
+    if (o.parentId !== undefined) shaped.parentId = o.parentId;
+    if (o.zIndex !== undefined) shaped.zIndex = o.zIndex;
+    out[id] = shaped;
+  }
+  return { ...dump, objects: out, documents: {} };
+}
+
+export function filterObjectsByBbox(dump, bbox) {
+  validateBbox(bbox);
+  if (!dump || typeof dump !== 'object') return dump;
+  const objects = dump.objects && typeof dump.objects === 'object' ? dump.objects : {};
+  const out = {};
+  for (const id of Object.keys(objects)) {
+    const o = objects[id];
+    if (o && typeof o === 'object' && bboxIntersects(o, bbox)) out[id] = o;
+  }
+  return dropOrphanDocuments({ ...dump, objects: out });
+}
+
+function bboxIntersects(o, bbox) {
+  if (o.type === 'arrow') {
+    const sp = o.start && typeof o.start === 'object' ? o.start.point : null;
+    const ep = o.end && typeof o.end === 'object' ? o.end.point : null;
+    if (
+      sp && ep &&
+      Number.isFinite(sp.x) && Number.isFinite(sp.y) &&
+      Number.isFinite(ep.x) && Number.isFinite(ep.y)
+    ) {
+      return (
+        (sp.x >= bbox.x1 && sp.x <= bbox.x2 && sp.y >= bbox.y1 && sp.y <= bbox.y2) ||
+        (ep.x >= bbox.x1 && ep.x <= bbox.x2 && ep.y >= bbox.y1 && ep.y <= bbox.y2)
+      );
+    }
+  }
+  const p = o.position;
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+  const w = Number.isFinite(o.width) ? o.width : 0;
+  const h = Number.isFinite(o.height) ? o.height : 0;
+  return p.x <= bbox.x2 && p.x + w >= bbox.x1 && p.y <= bbox.y2 && p.y + h >= bbox.y1;
+}
+
+function shapeBoardContent(content, { positionsOnly, bbox, includeDeleteEvents }) {
+  let out = stripAuditStores(content, { includeDeleteEvents });
+  if (!includeDeleteEvents) out = dropOrphanDocuments(out);
+  if (positionsOnly) out = toPositionsOnly(out);
+  if (bbox) out = filterObjectsByBbox(out, bbox);
+  return out;
+}
+
 /**
  * Get full board content: { documents: { docId: text }, objects: { oid: { type,
  * position, documentId, parentId, ... } }, ... } plus the other Yjs stores.
@@ -841,10 +1456,48 @@ export function mergeRawObjects(base, rawObjects) {
  * matching what reload-based probes read. Non-object stores pass through
  * EXACTLY as the model dump rendered them.
  *
+ * opts (all optional):
+ *   positionsOnly       — objects shaped to { id, type, position, width,
+ *                         height, parentId, zIndex }; documents stripped.
+ *   bbox                — { x1, y1, x2, y2 } filter; frames intersect by rect
+ *                         and their children are NOT auto-included; arrows
+ *                         match when either endpoint lies inside.
+ *   includeDeleteEvents — keep the delete-audit store and orphan documents
+ *                         (full raw dump).
+ * Default (no opts): delete-events-metaStore stripped and orphan documents
+ * dropped. The cache stores the RAW merged content; shaping is applied per
+ * call, so every opts combination reads from the same cache entry.
+ *
  * getBoardSummary / searchBoardText build on this, so they inherit the fix.
- * The boardCache stores the CORRECTED content; TTL/invalidation unchanged.
  */
-export async function getBoardContent(boardId) {
+export async function getBoardContent(boardId, opts = {}) {
+  if (opts == null || typeof opts !== 'object' || Array.isArray(opts)) {
+    throw new Error('opts must be an object');
+  }
+  if (opts.positionsOnly !== undefined && opts.positionsOnly !== null && typeof opts.positionsOnly !== 'boolean') {
+    throw new Error(`opts.positionsOnly must be a boolean, got ${typeof opts.positionsOnly}`);
+  }
+  if (
+    opts.includeDeleteEvents !== undefined &&
+    opts.includeDeleteEvents !== null &&
+    typeof opts.includeDeleteEvents !== 'boolean'
+  ) {
+    throw new Error(`opts.includeDeleteEvents must be a boolean, got ${typeof opts.includeDeleteEvents}`);
+  }
+  if (opts.bbox !== undefined && opts.bbox !== null) validateBbox(opts.bbox);
+
+  const { meta, content } = await loadBoardContent(boardId);
+  return {
+    meta,
+    content: shapeBoardContent(content, {
+      positionsOnly: Boolean(opts.positionsOnly),
+      bbox: opts.bbox || null,
+      includeDeleteEvents: Boolean(opts.includeDeleteEvents),
+    }),
+  };
+}
+
+async function loadBoardContent(boardId) {
   const cached = getCachedBoard(boardId);
   if (cached) return { meta: cached.meta, content: cached.content };
 
@@ -863,9 +1516,8 @@ export async function getBoardContent(boardId) {
     );
     if (dump?.__error) throw new Error(dump.__error + (dump.stack ? '\n' + dump.stack : ''));
     const content = mergeRawObjects(dump.base, dump.objects);
-    const result = { meta, content };
     boardCache.set(boardId, meta, content);
-    return result;
+    return { meta, content };
   } finally {
     await session.release();
   }
@@ -889,6 +1541,108 @@ export async function searchBoardText(boardId, query) {
   return searchInBoardContent(content, query);
 }
 
+export function normalizeFontFamily(s) {
+  return String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function buildFontSpec({ fontSize, fontFamily, bold = false, italic = false }) {
+  const style = italic ? 'italic' : 'normal';
+  const weight = bold ? '700' : '400';
+  return `${style} ${weight} ${fontSize}px "${fontFamily}"`;
+}
+
+export async function measureText(boardId, spec) {
+  if (typeof spec?.text !== 'string' || spec.text.length === 0) {
+    throw new Error('measureText: text must be a non-empty string');
+  }
+  const fontSize = Number(spec.fontSize);
+  if (!Number.isFinite(fontSize) || fontSize < 1 || fontSize > 1000) {
+    throw new Error(
+      `measureText: fontSize must be a finite number in [1..1000], got ${JSON.stringify(spec.fontSize)}`
+    );
+  }
+  if (spec.letterSpacing != null) {
+    const ls = Number(spec.letterSpacing);
+    if (!Number.isFinite(ls) || ls < -10 || ls > 100) {
+      throw new Error(
+        `measureText: letterSpacing must be a finite number in [-10..100], got ${JSON.stringify(spec.letterSpacing)}`
+      );
+    }
+  }
+  if (typeof spec.fontFamily !== 'string' || spec.fontFamily.length === 0) {
+    throw new Error('measureText: fontFamily must be a non-empty string');
+  }
+  const params = {
+    text: spec.text,
+    fontSize,
+    fontFamily: spec.fontFamily,
+    bold: Boolean(spec.bold),
+    italic: Boolean(spec.italic),
+    letterSpacing: spec.letterSpacing != null ? Number(spec.letterSpacing) : null,
+  };
+  const session = await getBoardSession(boardId);
+  try {
+    const expr = `(async () => {
+      const normalizeFontFamily = ${normalizeFontFamily.toString()};
+      const buildFontSpec = ${buildFontSpec.toString()};
+      const p = ${JSON.stringify(params)};
+      try {
+        const wanted = normalizeFontFamily(p.fontFamily);
+        const families = [];
+        const seen = new Set();
+        for (const f of Array.from(document.fonts)) {
+          const fam = String(f.family || '').replace(/^['"]|['"]$/g, '');
+          const norm = normalizeFontFamily(fam);
+          if (!norm || seen.has(norm)) continue;
+          seen.add(norm);
+          families.push(fam);
+          if (norm !== wanted) continue;
+          const fontSpec = buildFontSpec({ fontSize: p.fontSize, fontFamily: fam, bold: p.bold, italic: p.italic });
+          await document.fonts.load(fontSpec, p.text.slice(0, 100));
+          if (document.fonts.check && !document.fonts.check(fontSpec)) {
+            return { __error: 'refusing to measure in a substitute font: ' + fontSpec };
+          }
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          ctx.font = fontSpec;
+          if (p.letterSpacing != null) {
+            try {
+              ctx.letterSpacing = p.letterSpacing + 'px';
+            } catch (e) {
+              return { __error: 'letterSpacing not supported in this renderer' };
+            }
+          }
+          const lines = p.text.split('\\n');
+          const metrics = lines.map((ln) => ctx.measureText(ln));
+          const a = metrics[0].fontBoundingBoxAscent;
+          const d = metrics[0].fontBoundingBoxDescent;
+          if (a === undefined || d === undefined) {
+            return { __error: 'fontBoundingBox metrics unavailable' };
+          }
+          const lineHeightPx = a + d;
+          return {
+            ok: true,
+            fontFamily: fam,
+            widthPx: Math.max(...metrics.map((m) => m.width)),
+            lineHeightPx,
+            heightPx: lineHeightPx * lines.length,
+            lines: lines.map((ln, i) => ({ text: ln, widthPx: metrics[i].width })),
+          };
+        }
+        const available = families.slice(0, 20).join(', ');
+        return { __error: 'font not found: ' + p.fontFamily + '. Available: ' + available };
+      } catch (e) {
+        return { __error: String(e), stack: e.stack };
+      }
+    })()`;
+    const res = await session.evaluate(expr, { awaitPromise: true });
+    if (res && res.__error) throw new Error(res.__error);
+    return res;
+  } finally {
+    await session.release();
+  }
+}
+
 /**
  * Add a sticker to a board. Returns the new object id.
  * The sticker text content is stored in a separate "document" (Y.Map keyed by docId).
@@ -898,7 +1652,10 @@ export async function searchBoardText(boardId, query) {
  * smallest frame containing its center (computed in the same evaluate from
  * the current board state); an explicit parentId always wins.
  */
-export async function addSticker(boardId, { text, x, y, width = 192, height = 192, color = 'yellow', parentId = null }) {
+export async function addSticker(boardId, { text, runs, x, y, width = 192, height = 192, color = 'yellow', parentId = null }) {
+  const tr = splitTextAndRuns(text, runs);
+  assertCoord(Number(x), 'addSticker: x');
+  assertCoord(Number(y), 'addSticker: y');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -907,6 +1664,7 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
       `(() => {
         ${OBJECTS_HELPER}
         ${FRAME_PICK_HELPERS}
+        ${SVC_READBACK_HELPER}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
@@ -921,6 +1679,22 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             const cy = ${Number(y) + (height || 192) / 2};
             autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
           }
+          const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+          if (svc && typeof svc.add === 'function') {
+            // RCA: svc.add owns zIndex (fractional, via zIndexService) and
+            // created.a (session counter) — creation fields must NOT carry
+            // them or the app model sees conflicting values.
+            svc.add({
+              type: 'sticker',
+              documentId: newDocId,
+              position: { x: ${Number(x)}, y: ${Number(y)} },
+              width: ${Number(width)},
+              height: ${Number(height)},
+              textScale: 0.7346875,
+              parentId: ${JSON.stringify(parentId || null)} || autoParentId,
+            }, newId);
+            return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, zIndex: svcZIndexReadback(svc, newId), native: true };
+          }
           const fields = {
             type: 'sticker',
             documentId: newDocId,
@@ -934,17 +1708,23 @@ export async function addSticker(boardId, { text, x, y, width = 192, height = 19
             parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, native: false };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
+    await ensureNativeZIndex(session, result);
 
     // Step 2: Set text in a SEPARATE evaluate call — this ensures the text
     // mutation happens AFTER backendService.add() has finished creating the
     // empty document, so our mutation isn't overwritten.
-    await setDocumentText(session, result.documentId, text);
-    await flushNow(session);
+    if (tr.runs) {
+      await setDocumentRuns(session, result.documentId, runsToSlateNodes(tr.runs));
+      await awaitPatchSynced(session);
+    } else {
+      await setDocumentText(session, result.documentId, tr.text);
+      await flushNow(session);
+    }
     return result;
   } finally {
     await session.release();
@@ -964,6 +1744,22 @@ const ALLOWED_OBJECT_TYPES = new Set([
   'stamp',
 ]);
 
+// Holst object types outside ALLOWED_OBJECT_TYPES that callers actually try to
+// pass — each gets an actionable rejection message instead of the generic
+// allowed-types error.
+const UNSUPPORTED_OBJECT_TYPE_HINTS = new Map([
+  [
+    'table',
+    'the live client stores table cells inside the table object (column-N/row-N keys), ' +
+      'which differs from its own import path — writing tables blind is unsafe; create tables via the Holst UI',
+  ],
+  ['table-cell', 'table cells belong to their parent table; create the table via the Holst UI'],
+  ['image', 'images are not supported by add_objects'],
+  ['link', 'embedded links are not supported by add_objects'],
+  ['drawing', 'drawings are not supported by add_objects'],
+  ['group', 'groups are not supported by add_objects'],
+]);
+
 /**
  * Core field names that addObjects always sets itself. extraFields may never
  * override these — doing so previously let a malformed item clobber `type`
@@ -980,6 +1776,136 @@ const RESERVED_FIELDS = new Set([
   'updated',
   'parentId',
 ]);
+
+// ---------------------------------------------------------------------------
+// Holst client render contract (extracted from the app.holst.so bundle).
+//
+// The client validates EVERY object state with a per-type zod schema on load
+// (DataService.stateIsValid → filterIncorrectCreates over
+// backendService.getCurrentState()) and SILENTLY DROPS objects that fail.
+// Observed schema requirements (2026-11):
+//   - every object:  type:string, position:{x,y}, zIndex:number, parentId?/linkTo?
+//   - shape:         documentId:string (NOT null!), width:number, height:number,
+//                    fixedSize:boolean, shapeType:string, lineHeight?
+//   - arrow:         start/end endpoints, arrowType:string (no fixedSize/doc needed)
+// An object that fails validation still lives in the raw Yjs store (so
+// get_board_content sees it), but it never reaches the render model:
+// window.objects lacks it, and arrows anchored to it log
+// "ArrowObject: draw: arrow ends are not valid" and are not drawn either.
+// ---------------------------------------------------------------------------
+
+/**
+ * The renderer's shape-kind map (client module "HolstShapeKind") has no entry
+ * for legacy/aliased names — an unknown kind falls back to a square draw, and
+ * historically-documented names like "round-rect" never existed client-side.
+ * Map the old MCP-documented aliases to the real client enum.
+ */
+const SHAPE_TYPE_ALIASES = new Map([
+  ['round-rect', 'roundedRectangle'],
+  ['rounded-rect', 'roundedRectangle'],
+  ['rectangle', 'roundedRectangle'],
+  ['rect', 'roundedRectangle'],
+  ['circle', 'ellipse'],
+  ['rhombus', 'diamond'],
+]);
+
+export function normalizeShapeType(shapeType) {
+  if (typeof shapeType !== 'string' || shapeType.length === 0) return shapeType;
+  return SHAPE_TYPE_ALIASES.get(shapeType) ?? shapeType;
+}
+
+/**
+ * The full shape-kind enum of the Holst client (module "HolstShapeKind",
+ * extracted from the app.holst.so bundle 2026-11-07; verified against a
+ * specimen set of every kind drawn on a live board). Unknown kinds do NOT
+ * fail the client's load-time schema (shapeType is validated as a plain
+ * string), but the renderer's shape-kind map has no entry for them — they
+ * fall back to a SQUARE draw. Callers should warn when a kind is not in
+ * this set.
+ *
+ * Groups: 19 basic, 25 flowchart-*, 18 bpmn-*.
+ */
+export const SHAPE_KINDS = new Set([
+  // basic
+  'square',
+  'roundedRectangle',
+  'ellipse',
+  'triangle',
+  'diamond',
+  'basic-speech-bubble',
+  'rightParallelogram',
+  'leftParallelogram',
+  'basic-star',
+  'basic-arrow-right',
+  'basic-arrow-left',
+  'basic-arrow-left-right',
+  'basic-pentagon',
+  'basic-hexagon',
+  'basic-octagon',
+  'basic-trapezoid',
+  'invertedTriangle',
+  'basic-cross',
+  'basic-cloud',
+  // flowchart-*
+  'flowchart-process',
+  'flowchart-decision',
+  'flowchart-terminator',
+  'flowchart-predefined-process',
+  'flowchart-document',
+  'flowchart-multiple-documents',
+  'flowchart-manual-input',
+  'flowchart-preparation',
+  'flowchart-data',
+  'flowchart-database',
+  'flowchart-direct-access-storage',
+  'flowchart-internal-storage',
+  'flowchart-manual-operation',
+  'flowchart-delay',
+  'flowchart-stored-data',
+  'flowchart-merge',
+  'flowchart-connector',
+  'flowchart-or',
+  'flowchart-summing-junction',
+  'flowchart-display',
+  'flowchart-off-page-connector',
+  'flowchart-left-curly-brace-annotation',
+  'flowchart-right-curly-brace-annotation',
+  'flowchart-comment',
+  'flowchart-note',
+  // bpmn-*
+  'bpmn-task',
+  'bpmn-transaction',
+  'bpmn-event-subprocess',
+  'bpmn-call-activity',
+  'bpmn-event-start',
+  'bpmn-event-start-non-interrupting',
+  'bpmn-event-intermediate',
+  'bpmn-event-intermediate-non-interrupting',
+  'bpmn-event-end',
+  'bpmn-conversation',
+  'bpmn-call-conversation',
+  'bpmn-gateway',
+  'bpmn-data-object',
+  'bpmn-data-store',
+  'bpmn-empty-pool',
+  'bpmn-group',
+  'bpmn-annotation',
+  'bpmn-message',
+]);
+
+/**
+ * Holst stores colors as {color, opacity}. App-created objects always carry
+ * opacity; write {color:"x"} objects diverge from that format. Accept the
+ * string form too (as documented for extraFields).
+ */
+export function normalizeColorField(value) {
+  if (value == null) return value;
+  if (typeof value === 'string') return { color: value, opacity: 1 };
+  if (typeof value === 'object' && !Array.isArray(value) && value.opacity === undefined) {
+    return { ...value, opacity: 1 };
+  }
+  return value;
+}
 
 /**
  * Build the `fields` object for a single addObjects item, with validation.
@@ -1003,11 +1929,21 @@ const RESERVED_FIELDS = new Set([
  * @param {number} zIndex — the zIndex to assign (caller computes baseZ + i)
  * @param {string|null} [parentId] — parent frame id; addObjects resolves the
  *   batch `{ ref: N }` form to an id before calling
- * @returns {{ fields: object, docId: string|null, text: string|null }}
+ * @returns {{ fields: object, docId: string|null, text: string|null, warnings: string[] }}
  */
 export function buildObjectFields(item, zIndex, parentId = null) {
   if (!item || typeof item !== 'object') {
     throw new Error(`buildObjectFields: item must be an object, got ${typeof item}`);
+  }
+  // Known Holst object types that add_objects deliberately does not support —
+  // reject with an actionable message instead of the generic allowed-types
+  // error. 'table' is the case users actually hit: the LIVE table format
+  // (cells embedded as column-N/row-N keys on the table object) differs from
+  // the client's import path (separate table-cell objects with rowId/columnId),
+  // so writing tables blind would produce objects the renderer may not bind.
+  const unsupportedHint = UNSUPPORTED_OBJECT_TYPE_HINTS.get(item.type);
+  if (unsupportedHint) {
+    throw new Error(`buildObjectFields: ${item.type} is not supported by add_objects — ${unsupportedHint}`);
   }
   if (!ALLOWED_OBJECT_TYPES.has(item.type)) {
     throw new Error(
@@ -1048,6 +1984,8 @@ export function buildObjectFields(item, zIndex, parentId = null) {
       `buildObjectFields: item.y must be a finite number, got ${JSON.stringify(item.y)} (type ${item.type})`
     );
   }
+  assertCoord(x, `buildObjectFields: item.x (type ${item.type})`);
+  assertCoord(y, `buildObjectFields: item.y (type ${item.type})`);
 
   let text = item.text != null && item.text !== '' ? String(item.text) : null;
   // docId is generated page-side (crypto.randomUUID in the browser context),
@@ -1074,7 +2012,8 @@ export function buildObjectFields(item, zIndex, parentId = null) {
   // produce a malformed object that crashed the board renderer. This block
   // closes that gap: it either fills in sensible defaults (matching the
   // dedicated functions) or throws when a required field is genuinely missing.
-  validateAndNormalizeTypeFields(item.type, safeExtra, text);
+  const typeWarnings = [];
+  validateAndNormalizeTypeFields(item.type, safeExtra, text, typeWarnings);
 
   // Stamps carry their content in `data.text`, never in a Yjs document
   // (addStamp never calls setDocumentText). If the caller used the top-level
@@ -1105,7 +2044,7 @@ export function buildObjectFields(item, zIndex, parentId = null) {
     fields.textScale = 0.7346875;
   }
 
-  return { fields, docId, text };
+  return { fields, docId, text, warnings: typeWarnings };
 }
 
 /**
@@ -1116,13 +2055,13 @@ export function buildObjectFields(item, zIndex, parentId = null) {
  * Throws on genuinely missing required fields. The goal is parity with the
  * dedicated functions: if addStamp always sets `data`, then addObjects must
  * too — either from the caller's extraFields, from the convenience `text`
- * shorthand, or by throwing.
  *
- * @param {string} type      — one of ALLOWED_OBJECT_TYPES
  * @param {object} safeExtra — sanitized extraFields (mutated in place)
  * @param {string|null} text — the item's text (for stamp convenience form)
+ * @param {string[]} [warnings] — collect non-fatal notes (unknown shapeType
+ *   kinds that will draw as a square fallback, borderRadius normalization)
  */
-function validateAndNormalizeTypeFields(type, safeExtra, text) {
+function validateAndNormalizeTypeFields(type, safeExtra, text, warnings = []) {
   switch (type) {
     case 'stamp': {
       // addStamp sets: data: { type: stampType, text }
@@ -1157,6 +2096,33 @@ function validateAndNormalizeTypeFields(type, safeExtra, text) {
           `buildObjectFields: shape.shapeType must be a string, got ${JSON.stringify(safeExtra.shapeType)}`
         );
       }
+      safeExtra.shapeType = normalizeShapeType(safeExtra.shapeType);
+      // The client's zod schema REQUIRES fixedSize:boolean on shapes — an
+      // object without it is silently dropped on board load (renders in the
+      // writing session, vanishes after reload). Default to the addShape /
+      // UI-created value.
+      if (safeExtra.fixedSize === undefined) safeExtra.fixedSize = true;
+      if (safeExtra.fillColor !== undefined) safeExtra.fillColor = normalizeColorField(safeExtra.fillColor);
+      if (safeExtra.strokeColor !== undefined) safeExtra.strokeColor = normalizeColorField(safeExtra.strokeColor);
+      if (safeExtra.textColor !== undefined) safeExtra.textColor = normalizeColorField(safeExtra.textColor);
+      // Client render contract: the roundedRectangle kind ignores an explicit
+      // borderRadius (it always draws min(w,h)/6); only `square` honors a
+      // caller radius (capsule max min(w,h)/2). The client itself normalizes
+      // roundedRectangle+radius to square on creation — mirror that.
+      if (safeExtra.borderRadius != null && safeExtra.shapeType === 'roundedRectangle') {
+        safeExtra.shapeType = 'square';
+        warnings.push(
+          'borderRadius: shapeType "roundedRectangle" ignores an explicit radius in the Holst client — normalized to "square" so the radius applies'
+        );
+      }
+      // Unknown kinds pass the client's load-time schema but draw as a square
+      // fallback — warn so the caller can fix the name.
+      if (!SHAPE_KINDS.has(safeExtra.shapeType)) {
+        warnings.push(
+          `shapeType ${JSON.stringify(safeExtra.shapeType)} is not in the Holst client's HolstShapeKind enum — ` +
+            'the object will pass validation but draw as a square fallback; see SHAPE_KINDS for the valid names'
+        );
+      }
       break;
     }
     case 'arrow': {
@@ -1175,9 +2141,20 @@ function validateAndNormalizeTypeFields(type, safeExtra, text) {
             '({ x, y } or { objectId, relativePoint: {x, y} })'
         );
       }
+      assertArrowEndpoint(safeExtra.start, 'buildObjectFields: arrow start');
+      assertArrowEndpoint(safeExtra.end, 'buildObjectFields: arrow end');
       safeExtra.start = normalizeArrowEndpoint(safeExtra.start);
       safeExtra.end = normalizeArrowEndpoint(safeExtra.end);
       if (safeExtra.arrowType == null) safeExtra.arrowType = 'elbow';
+      if (safeExtra.strokeColor !== undefined) safeExtra.strokeColor = normalizeColorField(safeExtra.strokeColor);
+      if (safeExtra.textColor !== undefined) safeExtra.textColor = normalizeColorField(safeExtra.textColor);
+      for (const k of ['texts', 'textColor', 'fontSize', 'textRotated']) {
+        if (safeExtra[k] !== undefined) {
+          throw new Error(
+            `buildObjectFields: arrow.${k} is not supported in addObjects (arrow labels need a post-creation direct-Y write; use addArrow)`
+          );
+        }
+      }
       break;
     }
     case 'frame': {
@@ -1367,6 +2344,22 @@ export async function addObjects(boardId, items) {
     }
   }
 
+  // Coordinate bounds, fail-fast BEFORE any page eval / session work: range-
+  // check x/y of every spec and arrow endpoints/relativePoints. Absent values
+  // keep their existing buildObjectFields errors.
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || typeof it !== 'object') continue;
+    if (it.type === 'arrow') {
+      const extra = it.extraFields && typeof it.extraFields === 'object' ? it.extraFields : {};
+      assertArrowEndpoint(extra.start, `addObjects: items[${i}].start`);
+      assertArrowEndpoint(extra.end, `addObjects: items[${i}].end`);
+      continue;
+    }
+    if (it.x != null) assertCoord(Number(it.x), `addObjects: items[${i}].x`);
+    if (it.y != null) assertCoord(Number(it.y), `addObjects: items[${i}].y`);
+  }
+
   // Spec rects for this batch (arrows excluded; simple-text has no predictable
   // size without explicit width/height, so it stays unanchored → center + warning).
   const specRects = new Map();
@@ -1423,7 +2416,8 @@ export async function addObjects(boardId, items) {
     // board in the same eval.
     const built = items.map((it, i) => {
       const explicit = typeof it.parentId === 'string' && it.parentId !== '' ? it.parentId : null;
-      const { fields, text } = buildObjectFields(it, 0, explicit); // zIndex placeholder
+      const { fields, text, warnings: buildWarnings } = buildObjectFields(it, 0, explicit); // zIndex placeholder
+      for (const w of buildWarnings) warnings.push(`items[${i}]: ${w}`);
       let auto;
       if (it.type === 'frame') {
         auto = { kind: 'frame-self', rect: itemRect(it) };
@@ -1519,7 +2513,15 @@ export async function addObjects(boardId, items) {
             const b = built[i];
             const id = b.id || crypto.randomUUID();
             const needsDoc = b.text != null && b.text !== '';
-            const docId = needsDoc ? crypto.randomUUID() : null;
+            // The client's zod schema requires documentId to be a STRING for
+            // shapes AND simple-texts — documentId:null fails safeParse and
+            // the object is silently dropped on the next board load. Both
+            // types therefore ALWAYS get a document; textless ones get an
+            // empty document (created in step 2 below) so the text editor
+            // behaves like on UI-created objects.
+            const needsEmptyDoc =
+              !needsDoc && (b.fields.type === 'shape' || b.fields.type === 'simple-text');
+            const docId = needsDoc || needsEmptyDoc ? crypto.randomUUID() : null;
 
             const fields = {
               ...b.fields,
@@ -1529,7 +2531,14 @@ export async function addObjects(boardId, items) {
             };
 
             objs.add(fields, id);
-            out.push({ index: b.index, id, docId, text: b.text != null ? b.text : null, parentId: fields.parentId || null });
+            out.push({
+              index: b.index,
+              id,
+              docId,
+              text: b.text != null ? b.text : null,
+              needsEmptyDoc,
+              parentId: fields.parentId || null,
+            });
           }
           return { ok: true, created: out };
         } catch (e) {
@@ -1547,6 +2556,10 @@ export async function addObjects(boardId, items) {
     for (const c of created.created) {
       if (c.text != null && c.docId) {
         await setDocumentText(session, c.docId, c.text);
+      } else if (c.needsEmptyDoc && c.docId) {
+        // Textless shape: the client requires documentId:string; materialise
+        // an empty document so the state matches UI-created shapes.
+        await setDocumentText(session, c.docId, '');
       }
     }
 
@@ -1568,8 +2581,15 @@ export async function addObjects(boardId, items) {
 /**
  * Update text on an existing sticker / shape / simple-text object.
  * Looks up the object's documentId and rewrites that document.
+ * Accepts a plain text string (back-compat) or { text, runs } — the two
+ * forms are mutually exclusive.
  */
-export async function updateText(boardId, objectId, text) {
+export async function updateText(boardId, objectId, textOrOpts) {
+  const opts = typeof textOrOpts === 'string' ? { text: textOrOpts } : textOrOpts || {};
+  const tr = splitTextAndRuns(opts.text, opts.runs);
+  if (tr.runs == null && tr.text == null) {
+    throw new Error('updateText: provide either text or runs');
+  }
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -1588,14 +2608,60 @@ export async function updateText(boardId, objectId, text) {
     );
     if (result?.__error) throw new Error(result.__error);
 
-    // Step 2: Set text using singleDocumentStore.createFromString()
-    // Use replace=true to delete old content first (createFromString appends otherwise)
-    await setDocumentText(session, result.documentId, text, { replace: true });
+    // Step 2: replace the document content (createFromString/createFromJSON
+    // append, so the old document entry is deleted first)
+    if (tr.runs) {
+      await setDocumentRuns(session, result.documentId, runsToSlateNodes(tr.runs), { replace: true });
+      await awaitPatchSynced(session);
+      return { ...result, runsApplied: true };
+    }
+    await setDocumentText(session, result.documentId, tr.text, { replace: true });
     await flushNow(session);
     return result;
   } finally {
     await session.release();
   }
+}
+
+/**
+ * Split ids into chunks of at most `size` (default 10). Pure helper, exported
+ * for unit tests; deleteObjects chunks its id list with it.
+ */
+export function chunkIds(ids, size = 10) {
+  if (!Array.isArray(ids)) {
+    throw new Error(`chunkIds: ids must be an array, got ${typeof ids}`);
+  }
+  if (!Number.isInteger(size) || size < 1) {
+    throw new Error(`chunkIds: size must be an integer >= 1, got ${JSON.stringify(size)}`);
+  }
+  const out = [];
+  for (let i = 0; i < ids.length; i += size) {
+    out.push(ids.slice(i, i + size));
+  }
+  return out;
+}
+
+/**
+ * Merge per-chunk delete results into one report. Pure helper, exported for
+ * unit tests. Each chunk result is { results: [{ id, status, error? }] } with
+ * status 'deleted' | 'alreadyGone' | 'failed'. Returns
+ * { ok, deleted, alreadyGone, failed, report }: report is the full per-id
+ * array in input order (dedup-free), failed entries carry their error string.
+ */
+export function mergeDeleteReports(chunkResults) {
+  const report = [];
+  const deleted = [];
+  const alreadyGone = [];
+  const failed = [];
+  for (const chunk of Array.isArray(chunkResults) ? chunkResults : []) {
+    for (const r of Array.isArray(chunk?.results) ? chunk.results : []) {
+      report.push(r);
+      if (r.status === 'deleted') deleted.push(r.id);
+      else if (r.status === 'alreadyGone') alreadyGone.push(r.id);
+      else failed.push(r.id);
+    }
+  }
+  return { ok: failed.length === 0, deleted, alreadyGone, failed, report };
 }
 
 /**
@@ -1608,14 +2674,13 @@ export async function deleteObject(boardId, objectId) {
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${DELETE_HELPER}
         try {
           const yDoc = window.ds.yPersistence.yDoc;
           const objs = getObjectsAccessor();
           const yDocs = yDoc.getMap('documents');
-          const docId = objs.getDocId(${JSON.stringify(objectId)});
-          objs.remove(${JSON.stringify(objectId)});
-          if (docId) yDocs.delete(docId);
-          return { ok: true, removed: ${JSON.stringify(objectId)}, removedDocument: docId || null };
+          const r = removeObjectInPage(objs, yDocs, ${JSON.stringify(objectId)});
+          return { ok: true, removed: r.id, removedDocument: r.removedDocument || null };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
@@ -1627,25 +2692,120 @@ export async function deleteObject(boardId, objectId) {
 }
 
 /**
+ * Bulk delete up to 200 objects per call. Shares deleteObject's in-page
+ * removal path (DELETE_HELPER), chunked at 10 ids per evaluate with a 120ms
+ * pause between ids. After all chunks the write waits for the server ack
+ * (bounded, 5s cap — must never hang) before the context is released.
+ * Returns mergeDeleteReports' shape: { ok, deleted, alreadyGone, failed,
+ * report }; duplicates in the request keep the status of the first occurrence.
+ */
+export async function deleteObjects(boardId, ids) {
+  if (
+    !Array.isArray(ids) ||
+    ids.length === 0 ||
+    ids.some((id) => typeof id !== 'string' || id.length === 0)
+  ) {
+    throw new Error('ids must be a non-empty array of object ids');
+  }
+  if (ids.length > 200) {
+    throw new Error('batch delete limit is 200 objects per call');
+  }
+
+  const unique = [...new Set(ids)];
+
+  invalidateBoardCache(boardId);
+  const session = await getBoardSession(boardId);
+  try {
+    const chunkResults = [];
+    for (const chunk of chunkIds(unique, 10)) {
+      const res = await session.evaluate(
+        `(async () => {
+          ${OBJECTS_HELPER}
+          ${DELETE_HELPER}
+          const ids = ${JSON.stringify(chunk)};
+          const objs = getObjectsAccessor();
+          const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+          const results = [];
+          for (let i = 0; i < ids.length; i++) {
+            try {
+              results.push(removeObjectInPage(objs, yDocs, ids[i]));
+            } catch (e) {
+              const msg = String((e && e.message) || e);
+              results.push({ id: ids[i], status: 'failed', error: msg.split('\\n')[0] });
+            }
+            if (i < ids.length - 1) await sleep(120);
+          }
+          return { results };
+        })()`,
+        { awaitPromise: true }
+      );
+      chunkResults.push(res);
+    }
+    await awaitPatchSynced(session);
+    const merged = mergeDeleteReports(chunkResults);
+    const byId = new Map(merged.report.map((r) => [r.id, r]));
+    const report = ids.map((id) => byId.get(id) || { id, status: 'failed', error: 'no result' });
+    return mergeDeleteReports([{ results: report }]);
+  } finally {
+    await session.release();
+  }
+}
+
+/**
  * Add a section header — a shape (square by default) with a text label inside.
- * shapeType: 'square' | 'circle' | 'round-rect' | 'rhombus' | 'triangle' (Holst supports more)
+ * shapeType uses the client's HolstShapeKind enum (see SHAPE_KINDS): 'square' |
+ * 'roundedRectangle' | 'ellipse' | 'triangle' | 'diamond' | 'basic-speech-bubble' |
+ * flowchart-* / bpmn-* и др. Legacy aliases ('round-rect', 'circle', 'rhombus',
+ * 'rect') are auto-mapped; unknown kinds draw as a square fallback (the result
+ * carries a shapeTypeWarning). An explicit borderRadius on a roundedRectangle is
+ * normalized to shapeType 'square' (the client ignores radii on roundedRectangle);
+ * the result carries borderRadiusNormalizedToSquare.
  *
  * When no explicit parentId is passed, the shape is auto-parented to the
  * smallest frame containing its center (see addSticker).
  */
 export async function addShape(boardId, {
   text = '',
+  runs,
   x,
   y,
   width = 240,
   height = 48,
-  shapeType = 'square',
+  shapeType: rawShapeType = 'square',
   fillColor = 'white6',
   strokeColor = 'gray12',
   strokeWidth = 2,
   fixedSize = true,
+  borderRadius = null,
   parentId = null,
 }) {
+  const shapeType = normalizeShapeType(rawShapeType);
+  const tr = splitTextAndRuns(text, runs);
+  assertCoord(Number(x), 'addShape: x');
+  assertCoord(Number(y), 'addShape: y');
+  let borderRadiusClamped = false;
+  let borderRadiusValue = null;
+  if (borderRadius != null) {
+    const requested = Number(borderRadius);
+    const maxR = Math.min(Number(width), Number(height)) / 2;
+    borderRadiusValue = Math.max(0, Math.min(requested, maxR));
+    borderRadiusClamped = borderRadiusValue !== requested;
+  }
+  // Client render contract: the roundedRectangle kind ignores an explicit
+  // borderRadius (fixed min(w,h)/6) — only `square` honors a caller radius.
+  // The client itself normalizes roundedRectangle+radius to square on
+  // creation, so mirror that here.
+  let borderRadiusNormalized = false;
+  let effShapeType = shapeType;
+  if (borderRadiusValue != null && effShapeType === 'roundedRectangle') {
+    effShapeType = 'square';
+    borderRadiusNormalized = true;
+  }
+  const shapeTypeWarning = SHAPE_KINDS.has(effShapeType)
+    ? null
+    : `shapeType ${JSON.stringify(effShapeType)} is not in the Holst client's HolstShapeKind enum — ` +
+      'the object will pass validation but draw as a square fallback; see SHAPE_KINDS for the valid names';
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -1654,6 +2814,7 @@ export async function addShape(boardId, {
       `(() => {
         ${OBJECTS_HELPER}
         ${FRAME_PICK_HELPERS}
+        ${SVC_READBACK_HELPER}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
@@ -1665,9 +2826,27 @@ export async function addShape(boardId, {
             const cy = ${Number(y) + (height || 192) / 2};
             autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
           }
+          const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+          if (svc && typeof svc.add === 'function') {
+            svc.add({
+              type: 'shape',
+              shapeType: ${JSON.stringify(effShapeType)},
+              documentId: newDocId,
+              width: ${Number(width)},
+              height: ${Number(height)},
+              fixedSize: ${Boolean(fixedSize)},
+              fillColor: { color: ${JSON.stringify(fillColor)}, opacity: 1 },
+              strokeColor: { color: ${JSON.stringify(strokeColor)}, opacity: 1 },
+              strokeWidth: ${Number(strokeWidth)},
+              ${borderRadiusValue != null ? `borderRadius: ${JSON.stringify(borderRadiusValue)},` : ''}
+              position: { x: ${Number(x)}, y: ${Number(y)} },
+              parentId: ${JSON.stringify(parentId || null)} || autoParentId,
+            }, newId);
+            return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, zIndex: svcZIndexReadback(svc, newId), native: true };
+          }
           const fields = {
             type: 'shape',
-            shapeType: ${JSON.stringify(shapeType)},
+            shapeType: ${JSON.stringify(effShapeType)},
             documentId: newDocId,
             width: ${Number(width)},
             height: ${Number(height)},
@@ -1675,6 +2854,7 @@ export async function addShape(boardId, {
             fillColor: { color: ${JSON.stringify(fillColor)}, opacity: 1 },
             strokeColor: { color: ${JSON.stringify(strokeColor)}, opacity: 1 },
             strokeWidth: ${Number(strokeWidth)},
+            ${borderRadiusValue != null ? `borderRadius: ${JSON.stringify(borderRadiusValue)},` : ''}
             position: { x: ${Number(x)}, y: ${Number(y)} },
             zIndex: objs.maxZ() + 1,
             created: { a: 0, t: Date.now() },
@@ -1682,15 +2862,24 @@ export async function addShape(boardId, {
             parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, native: false };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    if (borderRadiusNormalized) result.borderRadiusNormalizedToSquare = true;
+    if (shapeTypeWarning) result.shapeTypeWarning = shapeTypeWarning;
+    await ensureNativeZIndex(session, result);
 
     // Step 2: Set text in a separate evaluate
-    await setDocumentText(session, result.documentId, text);
-    await flushNow(session);
+    if (tr.runs) {
+      await setDocumentRuns(session, result.documentId, runsToSlateNodes(tr.runs));
+      await awaitPatchSynced(session);
+    } else {
+      await setDocumentText(session, result.documentId, tr.text);
+      await flushNow(session);
+    }
+    if (borderRadiusClamped) result.borderRadiusClamped = true;
     return result;
   } finally {
     await session.release();
@@ -1704,7 +2893,10 @@ export async function addShape(boardId, {
  * smallest frame containing its center. simple-text has no predictable
  * width/height, so a nominal 192x192 box is used for the center.
  */
-export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
+export async function addSimpleText(boardId, { text, runs, x, y, parentId = null }) {
+  const tr = splitTextAndRuns(text, runs);
+  assertCoord(Number(x), 'addSimpleText: x');
+  assertCoord(Number(y), 'addSimpleText: y');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -1713,6 +2905,7 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
       `(() => {
         ${OBJECTS_HELPER}
         ${FRAME_PICK_HELPERS}
+        ${SVC_READBACK_HELPER}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
@@ -1725,6 +2918,16 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
             const cy = ${Number(y) + 192 / 2};
             autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
           }
+          const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+          if (svc && typeof svc.add === 'function') {
+            svc.add({
+              type: 'simple-text',
+              position: { x: ${Number(x)}, y: ${Number(y)} },
+              documentId: newDocId,
+              parentId: ${JSON.stringify(parentId || null)} || autoParentId,
+            }, newId);
+            return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, zIndex: svcZIndexReadback(svc, newId), native: true };
+          }
           const fields = {
             type: 'simple-text',
             position: { x: ${Number(x)}, y: ${Number(y)} },
@@ -1735,19 +2938,106 @@ export async function addSimpleText(boardId, { text, x, y, parentId = null }) {
             parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null };
+          return { ok: true, id: newId, documentId: newDocId, parentId: autoParentId || null, native: false };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    await ensureNativeZIndex(session, result);
 
     // Step 2: Set text in a separate evaluate
-    await setDocumentText(session, result.documentId, text);
-    await flushNow(session);
+    if (tr.runs) {
+      await setDocumentRuns(session, result.documentId, runsToSlateNodes(tr.runs));
+      await awaitPatchSynced(session);
+    } else {
+      await setDocumentText(session, result.documentId, tr.text);
+      await flushNow(session);
+    }
     return result;
   } finally {
     await session.release();
   }
+}
+
+// -- arrow labels & elbow corridors -------------------------------------------
+
+/** Clamp a number into [0..1]; non-finite input falls back (0 is a VALID position — isFinite, never truthiness). */
+export function clamp01(n, fallback = 0.5) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return fallback;
+  return Math.min(1, Math.max(0, v));
+}
+
+/** Slate editor structure for an arrow label: one wrapper (with one paragraph) per line of text. */
+export function buildSlateEditor(text) {
+  return String(text)
+    .split('\n')
+    .map((line) => ({
+      type: 'wrapper',
+      key: randomUUID(),
+      children: [
+        {
+          type: 'paragraph',
+          key: randomUUID(),
+          children: [{ text: line }],
+        },
+      ],
+    }));
+}
+
+/**
+ * labelSide → renderer `anchor` on the arrow texts entry: undefined/'on' →
+ * undefined (key omitted — byte-identical to the on-line label), 'left' → 1,
+ * 'right' → -1. Sides are relative to the arrow's start→end direction.
+ * Anything else throws. Exported for unit tests.
+ */
+export function labelSideToAnchor(labelSide) {
+  if (labelSide == null || labelSide === 'on') return undefined;
+  if (labelSide === 'left') return 1;
+  if (labelSide === 'right') return -1;
+  throw new Error(`labelSide must be "on", "left" or "right", got ${JSON.stringify(labelSide)}`);
+}
+
+/** Build the `texts` field for an arrow label (single entry, position clamped to 0..1).
+ *  A finite non-zero `anchor` is written onto the entry as-is; anything else omits the key. */
+export function buildArrowTexts(text, position = 0.5, anchor) {
+  const entry = {
+    position: clamp01(position, 0.5),
+    id: randomUUID(),
+    text: String(text),
+    editor: buildSlateEditor(text),
+  };
+  if (Number.isFinite(anchor) && anchor !== 0) entry.anchor = anchor;
+  return [entry];
+}
+
+/**
+ * Validate + normalize elbowMidwayControls (elbow corridor lines): each item
+ * must carry EXACTLY ONE of x (vertical corridor at x) / y (horizontal
+ * corridor at y) as a finite number; the other side is normalized to null.
+ */
+export function validateElbowMidwayControls(list) {
+  if (!Array.isArray(list)) {
+    throw new Error('elbowMidwayControls must be an array');
+  }
+  if (list.length > 100) {
+    throw new Error('elbowMidwayControls is limited to 100 items');
+  }
+  return list.map((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('elbowMidwayControls items must have exactly one of x or y');
+    }
+    const hasX = item.x != null;
+    const hasY = item.y != null;
+    if (hasX === hasY) {
+      throw new Error('elbowMidwayControls items must have exactly one of x or y');
+    }
+    const v = assertCoord(
+      Number(hasX ? item.x : item.y),
+      `elbowMidwayControls[${index}].${hasX ? 'x' : 'y'}`
+    );
+    return hasX ? { x: v, y: null } : { x: null, y: v };
+  });
 }
 
 /**
@@ -1769,13 +3059,44 @@ export async function addArrow(boardId, {
   arrowType = 'elbow',  // 'elbow' | 'straight' | 'curved'
   strokeColor = 'gray10',
   parentId = null,
+  text,            // optional label (≤ 500 chars, '\n' = line break)
+  textPosition,    // optional 0..1 along the arrow (default 0.5)
+  textColor,       // optional label color name (same vocabulary as strokeColor)
+  fontSize,        // optional 1..200
+  textRotated,     // optional boolean
+  labelSide,       // optional 'on' | 'left' | 'right' — label side vs the start→end direction
+  elbowMidwayControls, // optional [{ x|null, y|null }] elbow corridors
 }) {
+  const hasLabel = text != null;
+  if (hasLabel && (typeof text !== 'string' || text.length === 0 || text.length > 500)) {
+    throw new Error('addArrow: text must be a non-empty string of at most 500 characters');
+  }
+  if (fontSize != null) {
+    const fs = Number(fontSize);
+    if (!Number.isFinite(fs) || fs < 1 || fs > 200) {
+      throw new Error('addArrow: fontSize must be a finite number in [1..200]');
+    }
+  }
+  if (textColor != null && typeof textColor !== 'string') {
+    throw new Error('addArrow: textColor must be a color name string (same vocabulary as strokeColor)');
+  }
+  const labelAnchor = labelSideToAnchor(labelSide);
+  if (labelAnchor != null && !hasLabel) {
+    throw new Error('labelSide left/right requires text');
+  }
+  const midway = elbowMidwayControls != null ? validateElbowMidwayControls(elbowMidwayControls) : null;
+  const requestedPos = textPosition != null ? Number(textPosition) : 0.5;
+  const labelPosition = clamp01(requestedPos, 0.5);
+  const posClamped = hasLabel && textPosition != null && labelPosition !== requestedPos;
+  assertArrowEndpoint(start, 'addArrow: start');
+  assertArrowEndpoint(end, 'addArrow: end');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const anchorIds = [start?.objectId, end?.objectId];
     const rectMap = await fetchRectMap(session, anchorIds);
     const { start: resolvedStart, end: resolvedEnd, warnings } = resolveArrow(start, end, rectMap);
+    if (posClamped) warnings.push('textPosition clamped to 0..1');
     // Arrow auto-parent: frameOf() of both endpoint owners must match. Owner
     // info (parentId/type) rides in the SAME geometry read as the anchors.
     const ownerOf = (id) => (id != null && rectMap.has(id) ? rectMap.get(id) : null);
@@ -1811,7 +3132,7 @@ export async function addArrow(boardId, {
           const fields = {
             type: 'arrow',
             arrowType: ${JSON.stringify(arrowType)},
-            strokeColor: { color: ${JSON.stringify(strokeColor)} },
+            strokeColor: { color: ${JSON.stringify(strokeColor)}, opacity: 1 },
             position: { x: 0, y: 0 },
             start: normalize(start),
             end: normalize(end),
@@ -1820,12 +3141,41 @@ export async function addArrow(boardId, {
             updated: null,
             parentId: ${JSON.stringify(parentId || autoParentId)},
           };
+          const midway = ${JSON.stringify(midway && midway.length ? midway : null)};
+          if (midway) fields.elbowMidwayControls = midway;
           objs.add(fields, newId);
           return { ok: true, id: newId, parentId: ${JSON.stringify(parentId || autoParentId)} };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    if (hasLabel) {
+      // RCA (v0.5.0 silent-drop class): texts/textColor/fontSize/textRotated
+      // are silently dropped when passed inside the backendService.add
+      // creation payload — they MUST be written by a SEPARATE direct-Y
+      // transact (WITHOUT_HISTORY) after the creation flush. Verified to
+      // survive full context reload byte-for-byte. elbowMidwayControls is
+      // the exception: it survives INSIDE the creation payload.
+      const patch = { texts: buildArrowTexts(text, labelPosition, labelAnchor) };
+      if (textColor != null) patch.textColor = { color: textColor, opacity: 1 };
+      if (fontSize != null) patch.fontSize = Number(fontSize);
+      if (textRotated != null) patch.textRotated = Boolean(textRotated);
+      const patchRes = await session.evaluate(
+        `(() => {
+          ${PATCH_HELPER}
+          try {
+            const r = applyDirectPatches([{ id: ${JSON.stringify(result.id)}, patch: ${JSON.stringify(patch)} }]);
+            if (r.missing.length) return { __error: 'addArrow: labeled arrow missing from yDoc storage after creation: ' + r.missing[0] };
+            return { ok: true, schema: r.schema, appliedCount: r.applied.length };
+          } catch (e) { return { __error: String(e), stack: e.stack }; }
+        })()`
+      );
+      if (patchRes?.__error) throw new Error(patchRes.__error + (patchRes.stack ? '\n' + patchRes.stack : ''));
+      await awaitPatchSynced(session);
+      const label = { text, position: labelPosition };
+      if (labelSide != null) label.labelSide = labelSide;
+      return { ...result, warnings, label };
+    }
     return { ...result, warnings };
   } finally {
     await session.release();
@@ -1857,6 +3207,8 @@ export async function addArrow(boardId, {
  * re-parenting decision changed the parentId.
  */
 export async function moveObject(boardId, objectId, { x, y }) {
+  assertCoord(Number(x), 'moveObject: x');
+  assertCoord(Number(y), 'moveObject: y');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -1986,23 +3338,25 @@ export async function setColor(boardId, objectId, { fillColor, strokeColor }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
-    // Build the patch in Node; the page only writes it via direct Y.
+    // Build the patch in Node; the page only writes it.
     const patch = {};
     if (fillColor) patch.fillColor = { color: fillColor, opacity: 1 };
     if (strokeColor) patch.strokeColor = { color: strokeColor, opacity: 1 };
-    const result = await session.evaluate(
-      `(() => {
-        ${PATCH_HELPER}
-        try {
-          const r = applyDirectPatches([{ id: ${JSON.stringify(objectId)}, patch: ${JSON.stringify(patch)} }]);
-          if (r.missing.length) return { __error: 'object not found: ' + r.missing[0] };
-          return { ok: true, id: ${JSON.stringify(objectId)}, schema: r.schema, appliedCount: r.applied.length };
-        } catch (e) { return { __error: String(e), stack: e.stack }; }
-      })()`
-    );
-    if (result?.__error) throw new Error(result.__error);
-    if (result?.appliedCount > 0) await awaitPatchSynced(session);
-    return result;
+    if (patchNeedsDirectY(patch)) {
+      return { ...(await directPatchSingle(session, objectId, patch)), native: false };
+    }
+    const r = await nativeUpdateOrPatch(session, [{ id: objectId, patch }]);
+    if (r.missingId) throw new Error('object not found: ' + r.missingId);
+    await awaitPatchSynced(session);
+    const applied = r.results.filter((x) => x.fields);
+    return {
+      ok: true,
+      id: objectId,
+      schema: applied.length ? applied[applied.length - 1].schema : undefined,
+      appliedCount: applied.length,
+      native: r.native,
+      converged: r.converged,
+    };
   } finally {
     await session.release();
   }
@@ -2022,15 +3376,31 @@ export async function addFrame(boardId, {
   height = 600,
   fillColor = 'white3',
 }) {
+  assertCoord(Number(x), 'addFrame: x');
+  assertCoord(Number(y), 'addFrame: y');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
     const result = await session.evaluate(
       `(() => {
         ${OBJECTS_HELPER}
+        ${SVC_READBACK_HELPER}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
+          const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+          if (svc && typeof svc.add === 'function') {
+            svc.add({
+              type: 'frame',
+              width: ${Number(width)},
+              height: ${Number(height)},
+              labelText: ${JSON.stringify(labelText)},
+              fillColor: { color: ${JSON.stringify(fillColor)} },
+              position: { x: ${Number(x)}, y: ${Number(y)} },
+              parentId: null,
+            }, newId);
+            return { ok: true, id: newId, parentId: null, zIndex: svcZIndexReadback(svc, newId), native: true };
+          }
           // Frames sit BELOW everything (negative zIndex) so they don't cover content.
           const fields = {
             type: 'frame',
@@ -2045,11 +3415,12 @@ export async function addFrame(boardId, {
             parentId: null,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId };
+          return { ok: true, id: newId, parentId: null, native: false };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    await ensureNativeZIndex(session, result);
     return result;
   } finally {
     await session.release();
@@ -2072,6 +3443,8 @@ export async function addStamp(boardId, {
   stampType = 'textStamp',
   parentId = null,
 }) {
+  assertCoord(Number(x), 'addStamp: x');
+  assertCoord(Number(y), 'addStamp: y');
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
@@ -2079,6 +3452,7 @@ export async function addStamp(boardId, {
       `(() => {
         ${OBJECTS_HELPER}
         ${FRAME_PICK_HELPERS}
+        ${SVC_READBACK_HELPER}
         try {
           const objs = getObjectsAccessor();
           const newId = (window.crypto || crypto).randomUUID();
@@ -2088,6 +3462,18 @@ export async function addStamp(boardId, {
             const cx = ${Number(x) + (width || 192) / 2};
             const cy = ${Number(y) + (height || 192) / 2};
             autoParentId = pickContainingFrameId(collectFrames(objs), cx, cy);
+          }
+          const svc = window.ds?.store?.objectBuilder?.getApp?.()?.objectsService;
+          if (svc && typeof svc.add === 'function') {
+            svc.add({
+              type: 'stamp',
+              data: { type: ${JSON.stringify(stampType)}, text: ${JSON.stringify(text)} },
+              width: ${Number(width)},
+              height: ${Number(height)},
+              position: { x: ${Number(x)}, y: ${Number(y)} },
+              parentId: ${JSON.stringify(parentId || null)} || autoParentId,
+            }, newId);
+            return { ok: true, id: newId, parentId: autoParentId || null, zIndex: svcZIndexReadback(svc, newId), native: true };
           }
           const fields = {
             type: 'stamp',
@@ -2101,11 +3487,12 @@ export async function addStamp(boardId, {
             parentId: ${JSON.stringify(parentId || null)} || autoParentId,
           };
           objs.add(fields, newId);
-          return { ok: true, id: newId, parentId: autoParentId || null };
+          return { ok: true, id: newId, parentId: autoParentId || null, native: false };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
     if (result?.__error) throw new Error(result.__error);
+    await ensureNativeZIndex(session, result);
     return result;
   } finally {
     await session.release();
@@ -2123,23 +3510,141 @@ export async function resizeObject(boardId, objectId, { width, height }) {
   invalidateBoardCache(boardId);
   const session = await getBoardSession(boardId);
   try {
-    // Build the patch in Node; the page only writes it via direct Y.
+    // Build the patch in Node; the page only writes it.
     const patch = {};
     if (width) patch.width = Number(width);
     if (height) patch.height = Number(height);
-    const result = await session.evaluate(
+    if (patchNeedsDirectY(patch)) {
+      return { ...(await directPatchSingle(session, objectId, patch)), native: false };
+    }
+    const r = await nativeUpdateOrPatch(session, [{ id: objectId, patch }]);
+    if (r.missingId) throw new Error('object not found: ' + r.missingId);
+    await awaitPatchSynced(session);
+    const applied = r.results.filter((x) => x.fields);
+    return {
+      ok: true,
+      id: objectId,
+      schema: applied.length ? applied[applied.length - 1].schema : undefined,
+      appliedCount: applied.length,
+      native: r.native,
+      converged: r.converged,
+    };
+  } finally {
+    await session.release();
+  }
+}
+
+/**
+ * Compute the zIndex that puts a target in front of / behind its same-parent
+ * siblings. Pure function, exported for unit tests.
+ *
+ * @param {number[]} siblingZIndexes — zIndex values of the target's
+ *   same-parent siblings, EXCLUDING the target (caller filters)
+ * @param {'front'|'back'} placement
+ * @returns {number} max + 1 ('front'), min - 1 ('back'), 0 when no siblings
+ */
+export function computeSiblingZIndex(siblingZIndexes, placement) {
+  if (placement !== 'front' && placement !== 'back') {
+    throw new Error('placement must be "front" or "back"');
+  }
+  const zs = Array.isArray(siblingZIndexes) ? siblingZIndexes : [];
+  if (zs.length === 0) return 0;
+  return placement === 'front' ? Math.max(...zs) + 1 : Math.min(...zs) - 1;
+}
+
+/**
+ * Set an object's z-order. Exactly one argument decides the new zIndex:
+ *   - placement 'front' | 'back' — relative to the object's SAME-PARENT
+ *     siblings only (an object inside a frame competes with that frame's
+ *     children, never with the whole board); or
+ *   - an absolute zIndex in [-10000000..10000000].
+ *
+ * Persistence goes through the schema-aware direct-Y path (PATCH_HELPER) and
+ * waits for the server ack before the context is released — same write path
+ * as moveObject / resizeObject / setColor.
+ */
+export async function setZOrder(boardId, objectId, { placement, zIndex } = {}) {
+  const hasPlacement = placement != null;
+  const hasZIndex = zIndex != null;
+  if (hasPlacement === hasZIndex) {
+    throw new Error('provide either placement or zIndex, not both / neither');
+  }
+  if (hasPlacement && placement !== 'front' && placement !== 'back') {
+    throw new Error('placement must be "front" or "back"');
+  }
+  let targetZ = null;
+  if (hasZIndex) {
+    targetZ = Number(zIndex);
+    if (!Number.isFinite(targetZ) || targetZ < -10_000_000 || targetZ > 10_000_000) {
+      throw new Error(
+        `zIndex must be a finite number in [-10000000..10000000], got ${JSON.stringify(zIndex)}`
+      );
+    }
+  }
+
+  invalidateBoardCache(boardId);
+  const session = await getBoardSession(boardId);
+  try {
+    // Step 1: ONE read eval — target { id, parentId, zIndex } plus the
+    // same-parent sibling list (parentId null = root group), excluding the
+    // target itself and objects without a numeric zIndex.
+    const read = await session.evaluate(
       `(() => {
-        ${PATCH_HELPER}
+        ${OBJECTS_HELPER}
         try {
-          const r = applyDirectPatches([{ id: ${JSON.stringify(objectId)}, patch: ${JSON.stringify(patch)} }]);
-          if (r.missing.length) return { __error: 'object not found: ' + r.missing[0] };
-          return { ok: true, id: ${JSON.stringify(objectId)}, schema: r.schema, appliedCount: r.applied.length };
+          const objs = getObjectsAccessor();
+          const targetId = ${JSON.stringify(objectId)};
+          const all = objs.list();
+          const self = all.find((o) => o.id === targetId);
+          if (!self) return { target: null, siblings: [] };
+          const st = self.state || {};
+          const parentId = st.parentId != null ? st.parentId : null;
+          const siblings = [];
+          for (const o of all) {
+            if (o.id === targetId) continue;
+            const s = o.state || {};
+            if ((s.parentId != null ? s.parentId : null) !== parentId) continue;
+            if (typeof s.zIndex !== 'number') continue;
+            siblings.push({ id: o.id, zIndex: s.zIndex });
+          }
+          return {
+            target: { id: targetId, parentId, zIndex: typeof st.zIndex === 'number' ? st.zIndex : null },
+            siblings,
+          };
         } catch (e) { return { __error: String(e), stack: e.stack }; }
       })()`
     );
-    if (result?.__error) throw new Error(result.__error);
-    if (result?.appliedCount > 0) await awaitPatchSynced(session);
-    return result;
+    if (read?.__error) throw new Error(read.__error + (read.stack ? '\n' + read.stack : ''));
+    if (!read.target) throw new Error('object not found: ' + objectId);
+
+    // Step 2: compute the patch in Node; native-first write with the direct-Y
+    // guarantee (same routing as resizeObject / setColor).
+    const patch = {
+      zIndex: hasPlacement
+        ? computeSiblingZIndex(read.siblings.map((s) => s.zIndex), placement)
+        : targetZ,
+    };
+    let native = false;
+    let converged = true;
+    if (patchNeedsDirectY(patch)) {
+      await directPatchSingle(session, objectId, patch);
+    } else {
+      const r = await nativeUpdateOrPatch(session, [{ id: objectId, patch }]);
+      if (r.missingId) throw new Error('object not found: ' + r.missingId);
+      await awaitPatchSynced(session);
+      native = r.native;
+      converged = r.converged;
+    }
+    return {
+      ok: true,
+      id: objectId,
+      parentId: read.target.parentId,
+      previousZIndex: read.target.zIndex,
+      zIndex: patch.zIndex,
+      placement: placement ?? null,
+      native,
+      converged,
+    };
   } finally {
     await session.release();
   }
@@ -2148,7 +3653,7 @@ export async function resizeObject(boardId, objectId, { width, height }) {
 export async function whoAmI() {
   const session = await browserManager.getSession();
   try {
-    return await gapiInPage(session, '/gapi/current_user');
+    return await cachedGapiGet(session, '/gapi/current_user');
   } finally {
     await session.release();
   }
@@ -2177,4 +3682,502 @@ export async function flushBoard(boardId) {
   } finally {
     await session.release();
   }
+}
+
+// -- doctor (diagnostics, never throws) ---------------------------------------
+
+/**
+ * Fix hints per failing check; the FIRST failing check's hint becomes the
+ * top-level `recommendation`.
+ */
+const DOCTOR_RECOMMENDATIONS = {
+  config: 'fix HOLST_* env vars',
+  profile: 'close other browser windows using this profile / remove stale SingletonLock',
+  auth: 'login required: run with visible window or use bin/open-holst-browser.sh',
+  native: 'app bundle changed — legacy write path in effect',
+  gapi: 'check network/HOLST_BASE_URL',
+  board: 'board may not exist or is not shared with this account',
+};
+
+// In-page probes for the doctor. Distinct __doctor* markers keep the fake
+// sessions in unit tests unambiguous.
+const DOCTOR_AUTH_PROBE = `(() => {
+  try {
+    const auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
+    return { __doctorAuth: { token: Boolean(auth.token) } };
+  } catch (e) {
+    return { __doctorAuth: { token: false } };
+  }
+})()`;
+
+const DOCTOR_NATIVE_PROBE = `(() => {
+  let ok = false;
+  let ds = false;
+  try {
+    ds = typeof window.ds !== 'undefined' && window.ds != null;
+    ok = typeof window.ds?.store?.objectBuilder?.getApp?.()?.objectsService?.update === 'function';
+  } catch (e) {
+    ok = false;
+  }
+  return { __doctorNative: ok, __doctorDs: ds };
+})()`;
+
+function nativeCheck(probe) {
+  const native = Boolean(probe?.__doctorNative);
+  return {
+    name: 'native',
+    pass: native,
+    detail: native
+      ? 'objectsService available (native writes)'
+      : 'objectsService unavailable — legacy direct-Y writes only',
+  };
+}
+
+/**
+ * SingletonLock state without mutating anything (unlike
+ * clearStaleSingletonLocks): { present, stale, owner } — stale means the
+ * recorded owner PID is dead and the lock will be auto-cleaned at launch.
+ */
+function inspectSingletonLock(userDataDir) {
+  const lockPath = join(userDataDir, 'SingletonLock');
+  let raw;
+  try {
+    raw = readlinkSync(lockPath); // macOS/Linux: symlink -> "hostname-pid"
+  } catch (e) {
+    if (e.code === 'ENOENT') return { present: false, stale: false, owner: null };
+    try {
+      raw = readFileSync(lockPath, 'utf8'); // rare: regular file fallback
+    } catch {
+      return { present: true, stale: false, owner: null, unreadable: true };
+    }
+  }
+  const [lockHost, pidPart] = String(raw).trim().split(/-(?=\d+$)/);
+  const pid = Number(pidPart);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { present: true, stale: false, owner: null };
+  }
+  let alive = true;
+  try {
+    process.kill(pid, 0); // liveness probe
+  } catch (e) {
+    alive = e.code === 'EPERM'; // ESRCH → dead; EPERM etc. → assume alive
+  }
+  return { present: true, stale: !alive, owner: pid, host: lockHost || null };
+}
+
+function doctorDetail(e) {
+  return String(e?.message ?? e).split('\n', 1)[0];
+}
+
+/**
+ * Diagnostics for humans and agents. NEVER throws: every check is wrapped and
+ * yields { name, pass, detail }. Without boardId — global checks only; with
+ * boardId — additionally the board readiness gate + object count.
+ *
+ * Checks:
+ *   config  — env parse (getHolstConfig) + policy summary
+ *   profile — user-data dir presence + SingletonLock state (a lock held by a
+ *             LIVE owner fails only when no browser context is alive; our own
+ *             running context legitimately holds the lock)
+ *   browser — context / page-pool status (informational: the context launches
+ *             on demand, so "not launched yet" is healthy)
+ *   auth    — token presence in localStorage['social-auth-store']
+ *   native  — objectsService.update availability (native write path)
+ *   gapi    — /gapi/current_user reachability (cache bypass)
+ *   board   — (boardId only) yDoc share gate + object count
+ *
+ * @param {string} [boardId]
+ * @returns {Promise<{ ok: boolean, checks: Array<{ name: string, pass: boolean, detail: string }>, verdict: 'healthy'|'degraded', recommendation: string|null }>}
+ */
+export async function doctor(boardId) {
+  const checks = [];
+
+  try {
+    const config = getHolstConfig();
+    const policy = getPolicy();
+    checks.push({
+      name: 'config',
+      pass: true,
+      detail:
+        `baseUrl=${config.baseUrl}, headless=${config.browserHeadless}, poolSize=${config.poolSize}, ` +
+        `poolTtlMs=${config.poolTtlMs}, gapiCacheTtlMs=${config.gapiCacheTtlMs}; ` +
+        `policy: ${policy.readOnly ? 'read-only' : 'read-write'}, rw=${policy.rwIds.length}, ` +
+        `ro=${policy.roIds.length}, maxDumpBytes=${policy.maxDumpBytes}`,
+    });
+  } catch (e) {
+    checks.push({ name: 'config', pass: false, detail: doctorDetail(e) });
+  }
+
+  let status = { contextAlive: false, poolKeys: [], poolSizes: 0 };
+  let browserCheckPushed = false;
+  try {
+    status = browserManager.getStatus();
+  } catch (e) {
+    checks.push({ name: 'browser', pass: false, detail: doctorDetail(e) });
+    browserCheckPushed = true;
+  }
+
+  try {
+    const dir = getHolstConfig().browserUserDataDir;
+    const dirPresent = existsSync(dir);
+    const lock = dirPresent ? inspectSingletonLock(dir) : { present: false, stale: false };
+    const lockOurs = lock.present && !lock.stale && status.contextAlive;
+    const lockText = !lock.present
+      ? 'absent'
+      : lock.unreadable
+        ? 'present (unreadable)'
+        : lock.owner == null
+          ? 'present (owner unknown)'
+          : lock.stale
+            ? `present, owner ${lock.owner} DEAD (stale — auto-cleaned at launch)`
+            : lockOurs
+              ? `present, owner ${lock.owner} alive (browser context in use)`
+              : `present, owner ${lock.owner} alive (foreign browser window?)`;
+    checks.push({
+      name: 'profile',
+      pass: dirPresent && (lock.present ? lock.stale || lockOurs || lock.unreadable : true),
+      detail: `${dir}: dir ${dirPresent ? 'present' : 'MISSING'}, SingletonLock: ${lockText}`,
+    });
+  } catch (e) {
+    checks.push({ name: 'profile', pass: false, detail: doctorDetail(e) });
+  }
+
+  if (!browserCheckPushed) {
+    checks.push({
+      name: 'browser',
+      pass: true,
+      detail:
+        (status.contextAlive ? 'context alive' : 'context not launched yet (created on demand)') +
+        `, pool: ${status.poolSizes} page(s)` +
+        (status.poolKeys.length ? ` [${status.poolKeys.join(', ')}]` : ''),
+    });
+  }
+
+  let session = null;
+  try {
+    session = await browserManager.getSession({ path: '/' });
+  } catch (e) {
+    checks.push({ name: 'auth', pass: false, detail: `no session: ${doctorDetail(e)}` });
+  }
+  if (session) {
+    try {
+      const probe = await session.evaluate(DOCTOR_AUTH_PROBE);
+      const tokenPresent = Boolean(probe?.__doctorAuth?.token);
+      checks.push({
+        name: 'auth',
+        pass: tokenPresent,
+        detail: tokenPresent ? 'token present' : 'no token (login required)',
+      });
+    } catch (e) {
+      checks.push({ name: 'auth', pass: false, detail: doctorDetail(e) });
+    }
+
+    if (boardId == null || boardId === '') {
+      try {
+        const probe = await session.evaluate(DOCTOR_NATIVE_PROBE);
+        // The editor (window.ds) only boots on BOARD pages — on the home page
+        // the check is unevaluatable, not failed (bundle drift on an editor
+        // context still fails in the board flow).
+        if (!probe?.__doctorDs) {
+          checks.push({
+            name: 'native',
+            pass: true,
+            detail:
+              'skipped: the home page does not boot the editor (window.ds) — pass boardId to check the native write path',
+          });
+        } else {
+          checks.push(nativeCheck(probe));
+        }
+      } catch (e) {
+        checks.push({ name: 'native', pass: false, detail: doctorDetail(e) });
+      }
+    }
+
+    try {
+      const me = await gapiInPage(session, '/gapi/current_user');
+      const who = String(me?.email || me?.name || (me ? JSON.stringify(me) : '')).slice(0, 100);
+      checks.push({ name: 'gapi', pass: Boolean(me), detail: who || 'empty response' });
+    } catch (e) {
+      checks.push({ name: 'gapi', pass: false, detail: doctorDetail(e) });
+    }
+
+    await session.release().catch(() => {});
+  }
+
+  if (boardId != null && boardId !== '') {
+    try {
+      const boardSession = await getBoardSession(boardId);
+      let probe = null;
+      try {
+        probe = await boardSession.evaluate(DOCTOR_NATIVE_PROBE);
+      } catch {
+        probe = null;
+      }
+      await boardSession.release();
+      checks.push(nativeCheck(probe));
+      const { content } = await getBoardContent(boardId);
+      const objects = content && content.objects && typeof content.objects === 'object' ? content.objects : {};
+      const count = Array.isArray(objects) ? objects.length : Object.keys(objects).length;
+      checks.push({ name: 'board', pass: true, detail: `board ready, ${count} objects` });
+    } catch (e) {
+      checks.push({ name: 'board', pass: false, detail: doctorDetail(e) });
+    }
+  }
+
+  const failed = checks.find((c) => !c.pass);
+  const ok = !failed;
+  return {
+    ok,
+    checks,
+    verdict: ok ? 'healthy' : 'degraded',
+    recommendation: failed ? DOCTOR_RECOMMENDATIONS[failed.name] || null : null,
+  };
+}
+
+export function clampZoom(z) {
+  const v = Number(z);
+  if (!Number.isFinite(v)) return 1;
+  return Math.min(10, Math.max(0.01, v));
+}
+
+export function computeCameraFit(bbox, viewport, pad = 0.12) {
+  const w = (bbox.x2 - bbox.x1) * (1 + 2 * pad);
+  const h = (bbox.y2 - bbox.y1) * (1 + 2 * pad);
+  const zoom = clampZoom(Math.min(viewport.width / w, viewport.height / h));
+  return {
+    center: { x: (bbox.x1 + bbox.x2) / 2, y: (bbox.y1 + bbox.y2) / 2 },
+    zoom,
+    w,
+    h,
+  };
+}
+
+export function decodeBitmapDims(buf) {
+  if (!buf || buf.length < 10) return null;
+  if (buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    if (buf.length < 24) return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    for (let i = 2; i + 9 <= buf.length; i++) {
+      if (buf[i] !== 0xff) continue;
+      const marker = buf[i + 1];
+      if (
+        marker === 0xc0 || marker === 0xc1 || marker === 0xc2 ||
+        marker === 0xc3 || marker === 0xc9
+      ) {
+        return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+      }
+    }
+  }
+  return null;
+}
+
+// RCA: the camera fit/restore cycle mutates shared page state
+// (navigationService zoom/center), so concurrent screenshotBoard calls must
+// not interleave their fit and restore phases — serialise the whole body.
+let screenshotChain = Promise.resolve();
+
+async function screenshotBoardImpl(boardId, opts) {
+  const format = opts.format != null ? opts.format : 'jpeg';
+  if (format !== 'jpeg' && format !== 'png') {
+    throw new Error(`screenshotBoard: format must be "jpeg" or "png", got ${JSON.stringify(format)}`);
+  }
+  let quality = opts.quality != null ? opts.quality : 85;
+  if (format === 'jpeg' && (!Number.isInteger(quality) || quality < 1 || quality > 100)) {
+    throw new Error(`screenshotBoard: quality must be an integer in [1..100], got ${JSON.stringify(opts.quality)}`);
+  }
+  if (opts.bbox != null) {
+    const b = opts.bbox;
+    const finite =
+      b && typeof b === 'object' &&
+      Number.isFinite(b.x1) && Number.isFinite(b.y1) &&
+      Number.isFinite(b.x2) && Number.isFinite(b.y2);
+    if (!finite) {
+      throw new Error('screenshotBoard: bbox must be { x1, y1, x2, y2 } with finite numbers');
+    }
+    for (const k of ['x1', 'y1', 'x2', 'y2']) assertCoord(b[k], `screenshotBoard: bbox.${k}`);
+    if (b.x2 <= b.x1 || b.y2 <= b.y1) {
+      throw new Error(`screenshotBoard: bbox must satisfy x2 > x1 and y2 > y1, got ${JSON.stringify(b)}`);
+    }
+  }
+  const fresh = Boolean(opts.fresh);
+  const bbox = opts.bbox || null;
+
+  if (fresh) {
+    await browserManager._destroyContext();
+  }
+
+  const session = await getBoardSession(boardId);
+  let applied = null;
+  let restored = null;
+  try {
+    const canvasState = await session.evaluate(
+      `(() => {
+        try {
+          const app = window.ds?.store?.objectBuilder?.getApp?.();
+          const nav = app?.navigationService;
+          if (!nav) return { __error: 'navigation service unavailable' };
+          const canvases = Array.from(document.querySelectorAll('canvas'));
+          let board = null;
+          for (const c of canvases) {
+            if (!board || c.offsetWidth * c.offsetHeight > board.offsetWidth * board.offsetHeight) board = c;
+          }
+          if (!board) return { __error: 'no canvas element found' };
+          const rect = board.getBoundingClientRect();
+          let vp = null;
+          try {
+            // Live build: nav.center is the camera-center accessor; the
+            // visible-world rect (viewportRect) is the fallback (center =
+            // x+w/2, y+h/2). getStoredViewportRect() renders {} here.
+            const c = nav.center;
+            if (c && c.x != null && c.y != null) {
+              vp = { x: c.x, y: c.y };
+            } else {
+              const r = nav.viewportRect;
+              if (r && r.x != null && r.width != null) {
+                vp = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+              }
+            }
+          } catch {}
+          return {
+            canvasRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            dpr: window.devicePixelRatio || 1,
+            viewport: vp,
+            zoom: typeof nav.zoom === 'number' ? nav.zoom : null,
+          };
+        } catch (e) { return { __error: String(e), stack: e.stack }; }
+      })()`
+    );
+    if (canvasState?.__error) {
+      throw new Error(canvasState.__error + (canvasState.stack ? '\n' + canvasState.stack : ''));
+    }
+
+    const { canvasRect, dpr } = canvasState;
+    const beforeZoom = Number.isFinite(canvasState.zoom) ? canvasState.zoom : null;
+    const beforeCenter =
+      canvasState.viewport && canvasState.viewport.x != null && canvasState.viewport.y != null
+        ? { x: canvasState.viewport.x, y: canvasState.viewport.y }
+        : null;
+
+    if (bbox) {
+      const fit = computeCameraFit(bbox, { width: canvasRect.width, height: canvasRect.height });
+      const applyRes = await session.evaluate(
+        `(() => {
+          try {
+            const app = window.ds?.store?.objectBuilder?.getApp?.();
+            const nav = app?.navigationService;
+            if (!nav) return { __error: 'navigation service unavailable' };
+            nav.setViewportCenter(${fit.center.x}, ${fit.center.y});
+            if (typeof nav.setZoomManual === 'function') nav.setZoomManual(${fit.zoom});
+            else if (typeof nav.setZoom === 'function') nav.setZoom(${fit.zoom});
+            return { ok: true };
+          } catch (e) { return { __error: String(e), stack: e.stack }; }
+        })()`
+      );
+      if (applyRes?.__error) {
+        throw new Error(applyRes.__error + (applyRes.stack ? '\n' + applyRes.stack : ''));
+      }
+      await new Promise((r) => setTimeout(r, 700));
+      applied = { center: { x: fit.center.x, y: fit.center.y }, zoom: fit.zoom };
+    }
+
+    let buf;
+    try {
+      buf = await session.screenshot({
+        clip: { x: canvasRect.x, y: canvasRect.y, width: canvasRect.width, height: canvasRect.height },
+        type: format,
+        ...(format === 'jpeg' ? { quality } : {}),
+        animations: 'disabled',
+        caret: 'hide',
+      });
+    } finally {
+      if (bbox) {
+        // RCA: nav.zoom is a getter-only prototype accessor — a bare write is
+        // a silent no-op, so the camera goes back via setViewportCenter +
+        // setZoomManual/setZoom, never via a nav.zoom assignment.
+        try {
+          const restoreRes = await session.evaluate(
+            `(() => {
+              try {
+                const app = window.ds?.store?.objectBuilder?.getApp?.();
+                const nav = app?.navigationService;
+                if (!nav) return { __error: 'navigation service unavailable' };
+                ${beforeCenter ? `nav.setViewportCenter(${beforeCenter.x}, ${beforeCenter.y});` : ''}
+                ${beforeZoom != null ? `if (typeof nav.setZoomManual === 'function') nav.setZoomManual(${beforeZoom}); else if (typeof nav.setZoom === 'function') nav.setZoom(${beforeZoom});` : ''}
+                return { ok: true };
+              } catch (e) { return { __error: String(e), stack: e.stack }; }
+            })()`
+          );
+          if (restoreRes?.__error) throw new Error(restoreRes.__error);
+          await new Promise((r) => setTimeout(r, 700));
+          if (beforeCenter) {
+            const state = await session.evaluate(
+              `(() => {
+                try {
+                  const app = window.ds?.store?.objectBuilder?.getApp?.();
+                  const nav = app?.navigationService;
+                  if (!nav) return { __error: 'navigation service unavailable' };
+                  let x = null;
+                  let y = null;
+                  try {
+                    const c = nav.center;
+                    if (c && c.x != null && c.y != null) {
+                      x = c.x;
+                      y = c.y;
+                    } else {
+                      const r = nav.viewportRect;
+                      if (r && r.x != null && r.width != null) {
+                        x = r.x + r.width / 2;
+                        y = r.y + r.height / 2;
+                      }
+                    }
+                  } catch {}
+                  return { zoom: typeof nav.zoom === 'number' ? nav.zoom : null, x, y };
+                } catch (e) { return { __error: String(e), stack: e.stack }; }
+              })()`
+            );
+            if (state?.__error) throw new Error(state.__error);
+            if (state && beforeZoom != null && state.zoom != null && state.x != null && state.y != null) {
+              const zoomOk = Math.abs(state.zoom - beforeZoom) <= 1e-6;
+              const centerOk =
+                Math.abs(state.x - beforeCenter.x) <= 0.01 &&
+                Math.abs(state.y - beforeCenter.y) <= 0.01;
+              restored = zoomOk && centerOk;
+            } else {
+              restored = false;
+            }
+          }
+        } catch {
+          restored = false;
+        }
+      }
+    }
+
+    const dims = decodeBitmapDims(buf) || {
+      width: Math.round(canvasRect.width * dpr),
+      height: Math.round(canvasRect.height * dpr),
+    };
+    return {
+      __image: {
+        data: buf.toString('base64'),
+        mimeType: format === 'png' ? 'image/png' : 'image/jpeg',
+      },
+      width: dims.width,
+      height: dims.height,
+      bytes: buf.length,
+      dpr,
+      canvasRect,
+      restored,
+      applied: applied ?? null,
+    };
+  } finally {
+    await session.release();
+  }
+}
+
+export function screenshotBoard(boardId, opts = {}) {
+  const run = screenshotChain.then(() => screenshotBoardImpl(boardId, opts));
+  screenshotChain = run.catch(() => {});
+  return run;
 }

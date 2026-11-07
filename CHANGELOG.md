@@ -4,6 +4,302 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-11-07
+
+### Fixed
+- **Textless simple-text silently dropped on reload.** The client's zod schema
+  requires `documentId:string` for simple-texts too (verified live: stored
+  state `stateIsValid=false`, absent from `window.objects` after reload).
+  The bulk path now treats simple-text like shapes: it ALWAYS gets a
+  `documentId`, and textless ones materialize an empty document (matches
+  UI-created labels).
+
+### Added
+- **`SHAPE_KINDS` (exported, 62 kinds)** — the full shape-kind enum of the
+  Holst client (`HolstShapeKind`), extracted from the app bundle and verified
+  against a live specimen set of 61 kinds drawn in the UI (19 basic +
+  25 `flowchart-*` + 18 `bpmn-*`).
+- **Soft warning for unknown shapeType kinds.** Unknown names pass the
+  client's load-time schema but draw as a square fallback; `add_objects`
+  now collects a `warnings[]` entry (`items[N]: shapeType … not in the
+  HolstShapeKind enum`), `add_shape` returns a `shapeTypeWarning` field.
+- **`borderRadius` client-contract normalization.** The Holst client IGNORES
+  an explicit radius on `roundedRectangle` (fixed min(w,h)/6); only `square`
+  honors a caller radius (capsule, max min(w,h)/2). Following the client's
+  own creation contract, `add_objects`/`add_shape` now normalize
+  roundedRectangle + explicit radius to `square` (warnings entry /
+  `borderRadiusNormalizedToSquare` result flag) so the radius actually applies.
+- **Actionable rejection for unsupported Holst types.** `table`, `table-cell`,
+  `image`, `link`, `drawing`, `group` now fail fast with a hint instead of the
+  generic allowed-types error. Tables specifically: the LIVE client stores
+  cells inside the table object (`column-N`/`row-N` keys), which differs from
+  its own import path (separate `table-cell` objects with `rowId`/`columnId`)
+  — writing tables blind is unsafe; full support needs separate research.
+
+### Documented
+- Tool descriptions / reference / README (en+ru): the shape-kind groups, the
+  unknown-kind square-fallback warning, the borderRadius-on-roundedRectangle
+  contract, transparent color format `{ color: null, opacity: 1 }`, and the
+  unsupported-types rejection.
+
+## [0.17.0] - 2026-11-07
+
+### Fixed
+- **`add_objects` shapes invisible after reload (RCA: client-side zod load
+  filter).** The Holst client validates every object state against a per-type
+  zod schema on board load (`DataService.stateIsValid` →
+  `filterIncorrectCreates`) and SILENTLY DROPS objects that fail: the raw Yjs
+  store still returns them via `get_board_content`, but they never reach the
+  render model (`window.objects`), and arrows anchored to them log
+  `ArrowObject: draw: arrow ends are not valid` and are not drawn either.
+  The shape schema requires `fixedSize:boolean` and `documentId:string` (NOT
+  null) — both were missing/absent on shapes written by the bulk path
+  (`fixedSize` only existed in the dedicated `add_shape`; textless shapes got
+  `documentId:null`). Diagnosed against the live client bundle
+  (`stateIsValid` probe: stored shape false → +`fixedSize` true; model
+  presence check: exactly the 10 bulk shapes missing). Fix:
+  - `buildObjectFields` now defaults `fixedSize:true` for shapes (caller
+    override wins) and shapes ALWAYS get a `documentId` — textless shapes
+    additionally materialize an empty document (matches UI-created shapes).
+  - `shapeType` is normalized to the client's `HolstShapeKind` enum before
+    write: legacy documented names `round-rect`→`roundedRectangle`,
+    `circle`→`ellipse`, `rhombus`→`diamond`, `rect`→`roundedRectangle`
+    (new exported pure helper `normalizeShapeType()`; an unknown kind drew a
+    square fallback at best and diverged from the app's own objects).
+  - colors are normalized to the app format `{color, opacity}` — `opacity:1`
+    added when missing, string form accepted (new exported pure helper
+    `normalizeColorField()`; applied to shape fill/stroke/text and arrow
+    stroke/text, matching `add_shape`/`set_color` which already wrote
+    `opacity:1`).
+  - `add_arrow` now writes `strokeColor` with `opacity:1` too.
+- Tool descriptions / reference / README (en+ru) updated: the real client
+  shape-kind enum replaces the legacy list, and the render contract
+  (fixedSize + documentId required for shapes; silent load-time drop) is
+  documented so agents no longer follow the previously recommended-but-broken
+  payload shape. Unit tests updated + new cases (fixedSize default, alias
+  mapping, color normalization); E2E-verified on a live board: a textless
+  shape created via the fixed path with alias `rhombus` survives reload in
+  the render model (`stateIsValid` true, `shapeType:'diamond'`, document
+  materialized) and is deleted afterwards.
+
+## [0.16.0] - 2026-10-28
+
+### Changed
+- **Coordinate hardening: all geometric inputs bounded ±10 000 000 inclusive.**
+  Every board-space coordinate accepted by the write tools — object `x`/`y`
+  (`add_sticker` / `add_shape` / `add_simple_text` / `add_frame` / `add_stamp`,
+  `add_objects` specs, `move_object` position), arrow free-point endpoints and
+  `elbowMidwayControls` corridor values (`add_arrow`, arrows inside
+  `add_objects`) — must be a finite number within −10 000 000..10 000 000
+  INCLUSIVE; a provided `relativePoint` must be within 0..1 (previously
+  silently clamped with a warning — now rejected). New pure validators
+  `assertCoord` / `assertRelativePoint` / `assertMidwayControl` (exported,
+  unit-tested); `validateElbowMidwayControls` now bounds the finite corridor
+  value through the same `assertCoord` (its one-null x/y shape and existing
+  error messages are unchanged). Validation is fail-fast: it runs Node-side
+  BEFORE any page eval or board session is opened, so a rejected call can
+  never produce partial writes (fake-session tests assert zero `evaluate`
+  calls). `screenshot` / `get_board_content` bboxes are bound via the same
+  validator. Mirrors upstream Erliz fixes #62/#68/#69 and closes the adjacent
+  board-corruption class to the 2026-07-17 fix (null/NaN position).
+  `resize` width/height stay unbounded (matches upstream).
+
+## [0.15.0] - 2026-10-28
+
+### Added
+- **`labelSide` for arrow labels (`holst_add_arrow`).** `on` (default) keeps the
+  label on the line — the write omits the renderer `anchor` key, byte-identical
+  to the previous behavior; `left` → `anchor: 1`, `right` → `anchor: -1`,
+  written through the EXISTING direct-Y label transact (the same
+  WITHOUT_HISTORY patch that writes `texts`, with the `anchor` key added to the
+  texts entry — keys stay `position,id,text,editor[,anchor]`, label `position`
+  stays as requested). Sides are relative to the arrow's start→end direction.
+  Render consumption is PROVEN by byte-distinct fresh screenshots of the same
+  bbox for anchor absent vs 1 vs −1 (the render pipeline is byte-deterministic
+  — removing the key restored the exact baseline sha). `left`/`right` require
+  `text` (fail-fast Node-side validation); the response label echoes
+  `labelSide` when provided. New pure helper `labelSideToAnchor()`
+  (exported, unit-tested) — closes the 0.11.0 "Deferred" item.
+
+### Investigated and rejected
+- **Bulk creation via `objectsService.addMany` / `addManyOnTop`.** Objects
+  created with the service's bare-`a` created stamp (no `t`) are silently
+  dropped by the app after reload — 0/5 survival, reproduced 3×; the canary
+  `created={a:0,t}` persists while `created={a}` dies. `add_objects` /
+  `add_arrow` therefore intentionally stay on the legacy creation path, which
+  stamps `{a:0,t}` and persists 3/3 (verified with the shipped v0.14.0 code).
+  svc-based single creation (shipped in 0.11.0) stamps `{a,t}` and is
+  unaffected — persistence re-verified 3/3.
+
+## [0.14.0] - 2026-10-28
+
+### Added
+- **`holst_doctor` (read tool).** Never-throws diagnostics: every check is
+  wrapped and yields `{ name, pass, detail }`; the response is
+  `{ ok, checks, verdict: healthy|degraded, recommendation }` where the FIRST
+  failing check maps to a concrete fix hint. Checks: `config` (env parse via
+  `getHolstConfig` + policy summary: readOnly / rw / ro / maxDumpBytes),
+  `profile` (user-data dir presence + non-mutating SingletonLock inspection —
+  a lock held by a live owner fails only when no browser context is alive,
+  since our own running context legitimately holds it), `browser` (context /
+  page-pool status via a new readonly `BrowserManager.getStatus()` —
+  informational, a cold server is healthy), `auth` (token presence in
+  `localStorage['social-auth-store']`), `native` (objectsService.update
+  availability → native write path vs legacy direct-Y), `gapi`
+  (`/gapi/current_user`, cache bypass); with a `boardId` — additionally
+  `board` (the yDoc share readiness gate + object count from the standard
+  dual-schema read). Recommendations cover login, stale SingletonLock,
+  `HOLST_*` env fixes, network/`HOLST_BASE_URL`, board access and app-bundle
+  drift.
+- **`holst_reference` (read tool) and the `holst://docs/usage` resource.** New
+  pure module `src/reference.js` (no session, no network):
+  `buildReference()` returns RU lookup tables — palette names as used across
+  this codebase (marked as a non-canonical list), object types, limits
+  (delete_objects ≤200/call, arrow text ≤500, runs ≤50×2000, fontSize
+  1..200, letterSpacing −10..100, zIndex ±10 000 000, add_objects batches
+  ~50), timings (flush ≤5s, native converge ≤1500ms, pool TTL 120s, login
+  wait 150s, screenshot settle ~1.4s), the full env table
+  (`HOLST_BASE_URL` … `HOLST_MAX_DUMP_BYTES` with defaults), the font list
+  (Inter — safe default) and workflow tips; `buildUsageDoc()` is the
+  narrative usage manual served as the MCP resource `holst://docs/usage`
+  (`text/markdown`): connection model, read/write tools, labels/runs,
+  z-order, screenshot `fresh`, delete cascade caveat, flush, policy, pool.
+  The server now advertises the `resources` capability and answers
+  `resources/list` / `resources/read`.
+- **`createServer()` in `src/server.js`.** Server construction + handler
+  registration extracted into an exported factory; the two new request
+  handlers (`tools/list`, `tools/call` bodies) became named functions so the
+  refactor is indentation-neutral. The stdio entry attaches the transport
+  only when the module is the process entry point (`node src/server.js`,
+  including via npm bin symlinks) — the connect log line is unchanged — so
+  unit tests can import `createServer` and introspect the registered
+  handlers without opening stdio.
+
+## [0.13.0] - 2026-10-28
+
+### Added
+- **Token economy for `holst_get_board_content`.** Three modes on the same
+  tool, all Node-side shaping of the already-merged dump (the raw read path,
+  the cache and `HOLST_MAX_DUMP_BYTES` are unchanged; the cap still applies
+  after shaping):
+  - `positionsOnly: true` — objects shaped to `{ id, type, position, width,
+    height, parentId, zIndex }`, documents stripped entirely. Arrows (whose
+    stored `position` is the `{0,0}` trap while the real geometry lives in
+    `start.point` / `end.point`) carry the bounding box of their endpoints —
+    `position {x: minX, y: minY}`, `width/height = max − min` — so every
+    object stays locatable by plain rect math. Measured on the e2e board:
+    −41% bytes vs the full raw dump (316 892 → 188 028 B).
+  - `bbox {x1, y1, x2, y2}` — keep only objects whose rect intersects the
+    region; arrows match when EITHER endpoint lies inside (their `{0,0}`
+    rect would otherwise misjudge them); frame children are NOT
+    auto-included — widen the bbox to cover them. Orphan documents are
+    re-dropped after the filter. Combines with `positionsOnly` (shape
+    first, then filter).
+  - `includeDeleteEvents: true` — restores the full raw dump. The DEFAULT
+    call now strips the `delete-events-metaStore` audit store (kanban keeps
+    `task-card-statusesStore`) and drops orphan documents (documents no
+    object references — 59 of 789 on the e2e board, −0.8%). The flag is
+    future-proofing for heavy-delete boards where the audit store measured
+    56.5% of the dump (≈0% on the e2e board today).
+  Validation is loud: `bbox` must be finite with `x2 > x1` and `y2 > y1`;
+  the flags must be booleans. `get_board_summary` / `search_text` (built on
+  the same read) keep working unchanged.
+
+## [0.12.0] - 2026-10-28
+
+### Added
+- **Blast-radius policy layer (`src/policy.js`).** Env-driven write gate,
+  re-read fresh from `process.env` on every call: `HOLST_READ_ONLY=1` (or
+  `true`) disables all write tools; `HOLST_RW_BOARD_IDS` /
+  `HOLST_RO_BOARD_IDS` (comma-separated UUID lists, validated — garbage fails
+  loudly with the variable name and the offending entry) scope writes per
+  board with fail-closed semantics: a board in the RO list is denied even if
+  it is also listed in RW (RO wins); when only the RO list is set, it acts as
+  the entire write scope; when RW is set, every other board is denied.
+  Denials surface as regular tool errors an agent can act on, e.g.
+  `Error: board <id> is in HOLST_RO_BOARD_IDS (read-only)`.
+- **`HOLST_MAX_DUMP_BYTES` (default 2 000 000).** `holst_get_board_content`
+  refuses board dumps above the cap with an error pointing at
+  `holst_search_text` / `holst_get_board_summary` (or raising the limit) —
+  no more accidental multi-megabyte payloads into the model.
+- **Error sanitization at the server boundary.** Every tool error is
+  flattened to the first line of the message and capped at 1000 characters
+  (`…` marks truncation) before it reaches the client, so browser/page stack
+  noise never leaks to the model. Rich thrown errors inside `src/holst.js`
+  are unchanged — tests calling it directly keep seeing full messages.
+
+## [0.11.0] - 2026-10-28
+
+### Added
+- **Native write path (svc-based).** Creations of sticker / shape / simple-text /
+  frame / stamp now go through the app's own `objectsService` (`svc.add`), and the
+  patches of `resize_object` / `set_color` / `set_z_order` go native-first
+  (`svc.update`) with an automatic direct-Y fallback for legacy objects and
+  non-converged fields — direct-Y remains the guarantee. Effect: written fields
+  reach the app's model (`ds.getState`), so the canvas model updates and repaints
+  (repaint proxy proven: `getState(id).width === 300`); sequential object creation
+  dropped from ~25s to ~0.5s on the e2e board. Responses carry `native` /
+  `converged` flags. `move_object` and bulk `add_objects` intentionally stay on
+  the legacy path (re-parent and bulk semantics unproven via svc — candidates for
+  a future release, incl. `svc.addMany` for bulk).
+- **Per-board page pool.** Board pages are pooled per board in one browser
+  context (`HOLST_POOL_SIZE`, default 2; `HOLST_POOL_TTL_MS`, default 120000;
+  LRU eviction, idle TTL, single-flight acquires, page-death eviction,
+  registry-error safety net with legacy retry). Switching back to a recently
+  used board: 7687ms → 2ms. Context destroy now happens only on
+  idle/broken/fresh/login.
+- **gapi response cache.** `current_user` / `recent` / workspace `tree` responses
+  are cached Node-side with a TTL (`HOLST_GAPI_CACHE_TTL_MS`, default 60s), keyed
+  by token hash + endpoint URL — repeat `holst_list_boards` / `holst_whoami`
+  calls skip the network round-trips.
+- **Deferred: arrow `labelSide` (left/right).** The render-layer encoding is not
+  discoverable without a UI-specimen probe; labels along the line
+  (`textPosition`) shipped in 0.10.0.
+
+## [0.10.0] - 2026-10-28
+
+### Added
+- **`holst_measure_text` — real text measurement via the app's canvas renderer,
+  before creating objects.** Measures multi-line text (`\n` = newline) with the same
+  layout engine the board uses, so sticker/shape/simple-text sizes can be computed
+  instead of guessed. Args: `boardId`, `text`, `fontSize`, optional `fontFamily`
+  (case/separator-insensitive match, e.g. `Inter`; an unknown font fails with an
+  error listing the available ones), `bold`, `italic`, `letterSpacing` (px).
+  Returns `widthPx` / `heightPx` / `lineHeightPx` plus per-line widths. Works on
+  read-only boards. Fonts set on the live app: VideoJS, Inter, NotoSerif, OpenSans,
+  Roboto, SourceCodePro, NotoEmoji, EmojiMart — `Inter` is the safe default.
+- **`holst_delete_objects` — bulk delete.** Up to 200 ids per call, processed in
+  chunks of 10 per round-trip. The response carries a per-id report:
+  `deleted` | `alreadyGone` | `failed`. Caveat: arrows are NOT auto-cascade-deleted
+  when their endpoint objects die via this tool — pass arrow ids in the same call.
+- **`holst_set_z_order` — layer control.** Exactly one of `placement`
+  (`front` | `back`) or an absolute `zIndex` (−10 000 000..10 000 000).
+  `front`/`back` are sibling-scoped: relative to the objects sharing the same
+  parent — children of a frame compare only within their frame. Returns
+  `previousZIndex` / `zIndex`.
+- **`holst_screenshot` — board canvas screenshot returned as MCP image content.**
+  `bbox {x1, y1, x2, y2}` fits the region into the frame (the camera auto-restores
+  after capture; `restored` flag in the response meta). `format` jpeg | png
+  (default jpeg, `quality` 1..100, default 85). Works on empty boards.
+  `fresh: true` forces a server-truth reload before capture — needed after
+  `move_object` / `resize_object` / `set_z_order`, because the canvas does not
+  repaint direct writes. `withBase64` returns a text-only base64 response for
+  clients without image support.
+- **Arrow labels on `add_arrow`.** New optional params: `text` (label, `\n` =
+  newline, ≤500 chars), `textPosition` 0..1 along the arrow (default 0.5),
+  `textColor` (palette name, e.g. `gray10`), `fontSize`, `textRotated`; elbow
+  arrows additionally take `elbowMidwayControls` — an array of ≤100 `{ x, y }`
+  points where exactly one coordinate is non-null, subject to the elbow corridor
+  constraints. Labels are not available in `add_objects` bulk payloads — passing
+  them there fails with a loud error.
+- **Styled `runs` for text objects.** `add_sticker`, `add_shape`,
+  `add_simple_text` and `update_text` accept optional `runs`:
+  `[{ text, color? '#RRGGBB', bold?, italic?, underline?, strikethrough? }]` —
+  styled fragments written directly into the Slate document, so colors survive
+  (unlike the HTML path). Mutually exclusive with `text`.
+- **`borderRadius` on `add_shape`.** 0..min(w, h)/2, clamped; the maximum value
+  gives a capsule.
+
 ## [0.6.0] - 2026-10-08
 
 ### Added

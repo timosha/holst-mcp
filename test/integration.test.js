@@ -763,6 +763,226 @@ describe('holst_add_arrow', skip, () => {
 });
 
 // ---------------------------------------------------------------------------
+// add_arrow labels (text / textColor / fontSize / elbowMidwayControls)
+// ---------------------------------------------------------------------------
+
+describe('holst_add_arrow labels', skip, () => {
+  const createdIds = [];
+
+  after(async function () {
+    for (const id of createdIds) {
+      await holst.deleteObject(BOARD_ID, id).catch(() => {});
+    }
+    await reloadFromServer();
+  });
+
+  it('creates labeled arrow; label fields survive full reload', async () => {
+    const a = await holst.addSticker(BOARD_ID, { text: 'LabelA', x: 30000, y: 30000 });
+    const b = await holst.addSticker(BOARD_ID, { text: 'LabelB', x: 30600, y: 30400 });
+    createdIds.push(a.id, b.id);
+
+    const res = await timed('add_arrow labeled', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { objectId: a.id },
+        end: { objectId: b.id },
+        text: 'go\nnow',
+        textPosition: 0.3,
+        textColor: 'gray10',
+        fontSize: 14,
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.ok(res.ok, 'addArrow returns ok');
+    assert.deepEqual(res.label, { text: 'go\nnow', position: 0.3 });
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found after reload');
+    assert.ok(Array.isArray(arrow.texts) && arrow.texts.length === 1, 'texts has one entry');
+    assert.equal(arrow.texts[0].text, 'go\nnow');
+    assert.equal(arrow.texts[0].position, 0.3);
+    assert.equal(arrow.texts[0].editor.length, 2, 'two lines → two wrappers');
+    assert.equal(arrow.textColor?.color, 'gray10');
+    assert.equal(arrow.fontSize, 14);
+  });
+
+  it('persists elbowMidwayControls verbatim across reload', async () => {
+    const midX = 31000;
+    const res = await timed('add_arrow elbow corridor', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { x: 30000, y: 31000 },
+        end: { x: 30200, y: 31200 },
+        arrowType: 'elbow',
+        elbowMidwayControls: [{ x: midX }],
+      })
+    )();
+    createdIds.push(res.id);
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'elbow arrow found after reload');
+    assert.deepEqual(arrow.elbowMidwayControls, [{ x: midX, y: null }]);
+  });
+
+  it('clamps textPosition above 1 with a warning', async () => {
+    const res = await holst.addArrow(BOARD_ID, {
+      start: { x: 32000, y: 32000 },
+      end: { x: 32200, y: 32200 },
+      text: 'clamped',
+      textPosition: 2,
+    });
+    createdIds.push(res.id);
+    assert.ok(res.warnings.includes('textPosition clamped to 0..1'), 'warning present');
+    assert.equal(res.label.position, 1);
+  });
+
+  it('rejects empty text', async () => {
+    await assert.rejects(
+      () =>
+        holst.addArrow(BOARD_ID, {
+          start: { x: 33000, y: 33000 },
+          end: { x: 33200, y: 33200 },
+          text: '',
+        }),
+      /text/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// coordinate bounds (v0.16.0): live reject leaves the board untouched
+// ---------------------------------------------------------------------------
+
+describe('coordinate bounds (v0.16.0)', skip, () => {
+  it('add_arrow with an out-of-range free point rejects without touching the board', async () => {
+    const before = await holst.getBoardContent(BOARD_ID);
+    const countBefore = objectsToArray(before.content).length;
+    await assert.rejects(
+      () =>
+        holst.addArrow(BOARD_ID, {
+          start: { x: 20000000, y: 0 },
+          end: { x: 100, y: 0 },
+        }),
+      /10000000/
+    );
+    const after = await holst.getBoardContent(BOARD_ID);
+    assert.equal(
+      objectsToArray(after.content).length,
+      countBefore,
+      'board object count unchanged (no partial writes)'
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// add_arrow labelSide (on / left / right)
+// ---------------------------------------------------------------------------
+
+describe('holst_add_arrow labelSide', skip, () => {
+  const createdIds = [];
+
+  after(async function () {
+    for (const id of createdIds) {
+      await holst.deleteObject(BOARD_ID, id).catch(() => {});
+    }
+    await reloadFromServer();
+  });
+
+  it("labelSide 'left' persists anchor:1 on the texts entry", async () => {
+    const a = await holst.addSticker(BOARD_ID, { text: 'SideA', x: 34000, y: 34000 });
+    const b = await holst.addSticker(BOARD_ID, { text: 'SideB', x: 34600, y: 34400 });
+    createdIds.push(a.id, b.id);
+
+    const res = await timed('add_arrow labelSide left', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { objectId: a.id },
+        end: { objectId: b.id },
+        text: 'left label',
+        labelSide: 'left',
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.ok(res.ok, 'addArrow returns ok');
+    assert.equal(res.label.labelSide, 'left');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found after reload');
+    assert.ok(Array.isArray(arrow.texts) && arrow.texts.length === 1, 'texts has one entry');
+    assert.equal(arrow.texts[0].anchor, 1);
+    assert.equal(arrow.texts[0].position, 0.5);
+    assert.equal(arrow.texts[0].editor.length, 1, 'one line → one wrapper');
+  });
+
+  it("labelSide 'right' persists anchor:-1", async () => {
+    const a = await holst.addSticker(BOARD_ID, { text: 'SideC', x: 35000, y: 35000 });
+    const b = await holst.addSticker(BOARD_ID, { text: 'SideD', x: 35600, y: 35400 });
+    createdIds.push(a.id, b.id);
+
+    const res = await timed('add_arrow labelSide right', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { objectId: a.id },
+        end: { objectId: b.id },
+        text: 'right label',
+        labelSide: 'right',
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.equal(res.label.labelSide, 'right');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found after reload');
+    assert.equal(arrow.texts[0].anchor, -1);
+    assert.equal(arrow.texts[0].position, 0.5);
+  });
+
+  it("labelSide 'on' persists NO anchor key (byte-identical to the old shape)", async () => {
+    const a = await holst.addSticker(BOARD_ID, { text: 'SideE', x: 36000, y: 36000 });
+    const b = await holst.addSticker(BOARD_ID, { text: 'SideF', x: 36600, y: 36400 });
+    createdIds.push(a.id, b.id);
+
+    const res = await timed('add_arrow labelSide on', () =>
+      holst.addArrow(BOARD_ID, {
+        start: { objectId: a.id },
+        end: { objectId: b.id },
+        text: 'on-line label',
+        labelSide: 'on',
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.equal(res.label.labelSide, 'on');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const arrow = findObjectById(content.content, res.id);
+    assert.ok(arrow, 'arrow found after reload');
+    assert.ok(!Object.keys(arrow.texts[0]).includes('anchor'), 'no anchor key');
+    assert.equal(arrow.texts[0].position, 0.5);
+  });
+
+  it('labelSide left/right without text rejects', async () => {
+    await assert.rejects(
+      () =>
+        holst.addArrow(BOARD_ID, {
+          start: { x: 37000, y: 37000 },
+          end: { x: 37200, y: 37000 },
+          labelSide: 'left',
+        }),
+      /requires text/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Shape lifecycle: add shape → update text → verify → delete
 // ---------------------------------------------------------------------------
 
@@ -1055,7 +1275,7 @@ describe('holst_add_objects (Option A: bulk creation)', skip, () => {
     );
   });
 
-  it('bulk addObjects is faster than N individual addSticker calls', async () => {
+  it('bulk addObjects vs N svc addSticker calls: legacy bulk stays within its doc-wait bound', async () => {
     const N = 5;
     const stamp = Date.now();
 
@@ -1094,11 +1314,98 @@ describe('holst_add_objects (Option A: bulk creation)', skip, () => {
     );
 
     assert.equal(result.count, N, `bulk created ${N} objects`);
-    // Bulk should be faster. We don't assert a strict multiplier (board/network
-    // variance), just bulk < sequential.
+    // Phase 5.1 moved sequential creation to objectsService.add (svc), which
+    // creates documents synchronously — sequential no longer pays the legacy
+    // backendService.add document wait that addObjects still pays (a
+    // pre-existing condition on this board, ≥5s per text-bearing item even
+    // BEFORE 5.1: old runs logged sequential ≈ 25.5s vs bulk ≈ 25.4s). The
+    // old strict "bulk < sequential" relation is therefore inverted by the
+    // sequential speedup; what must hold instead is the legacy bound:
+    // bulk ≤ N × 5s doc-wait + flush/reload slack.
     assert.ok(
-      bulkMs < sequentialMs,
-      `bulk (${bulkMs}ms) should be faster than sequential (${sequentialMs}ms)`
+      bulkMs < N * 5500 + 15_000,
+      `legacy bulk (${bulkMs}ms) exceeds its N×5s doc-wait bound; ` +
+        `svc sequential for reference: ${sequentialMs}ms`
+    );
+    assert.ok(sequentialMs > 0 && bulkMs > 0, 'both patterns completed with sane timings');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// holst_delete_objects — bulk delete
+// ---------------------------------------------------------------------------
+
+describe('holst_delete_objects', skip, () => {
+  it('bulk deletes created stickers', async () => {
+    const N = 25;
+    const stamp = Date.now();
+    const items = Array.from({ length: N }, (_, i) => ({
+      type: 'sticker',
+      x: 60000 + i * 200,
+      y: 60000,
+      width: 192,
+      height: 192,
+      text: `bulk-del ${stamp} #${i}`,
+    }));
+    const add = await holst.addObjects(BOARD_ID, items);
+    assert.ok(add.ok, 'addObjects returns ok');
+    assert.equal(add.created.length, N, '25 stickers created in one call');
+    const ids = add.created.map((c) => c.id);
+    createdIds.push(...ids);
+
+    const result = await timed('delete_objects: 25 stickers', () =>
+      holst.deleteObjects(BOARD_ID, ids)
+    )();
+
+    assert.equal(result.ok, true, 'deleteObjects reports ok');
+    assert.equal(result.deleted.length, N, 'all 25 ids reported deleted');
+    assert.deepEqual(result.failed, [], 'no failed ids');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    for (const id of ids) {
+      assert.equal(
+        findObjectById(content.content, id),
+        null,
+        `deleted sticker ${id} is gone from server-persisted content`
+      );
+    }
+  });
+
+  it('reports alreadyGone for cascade-deleted arrows and previously deleted stickers', async () => {
+    const stamp = Date.now();
+    const add = await holst.addObjects(BOARD_ID, [
+      { type: 'sticker', x: 61000, y: 61000, width: 192, height: 192, text: `bulk-del-a ${stamp}` },
+      { type: 'sticker', x: 61400, y: 61000, width: 192, height: 192, text: `bulk-del-b ${stamp}` },
+      { type: 'arrow', extraFields: { start: { ref: 0 }, end: { ref: 1 } } },
+    ]);
+    assert.ok(add.ok, 'batch with arrow created');
+    const [s1, s2, arrow] = add.created.map((c) => c.id);
+    createdIds.push(s1, s2, arrow);
+
+    // Delete the two endpoint stickers first.
+    const first = await holst.deleteObjects(BOARD_ID, [s1, s2]);
+    assert.equal(first.ok, true, 'endpoint stickers deleted');
+    assert.deepEqual([...first.deleted].sort(), [s1, s2].sort());
+
+    // Live-probe reality (2026-10-28): the raw backendService.remove path does
+    // NOT cascade-remove arrows whose endpoints died — the arrow survives and
+    // must be deleted explicitly (hence status 'deleted' here, not 'alreadyGone').
+    const second = await holst.deleteObjects(BOARD_ID, [arrow, s1]);
+    assert.equal(second.ok, true, 'second bulk delete reports ok');
+    const statusOf = Object.fromEntries(second.report.map((r) => [r.id, r.status]));
+    assert.equal(statusOf[s1], 'alreadyGone', 'sticker1 already gone');
+    assert.equal(
+      statusOf[arrow],
+      'deleted',
+      'arrow survives endpoint deletion (no cascade on the raw remove path) and is deleted by this call'
+    );
+  });
+
+  it('rejects more than 200 ids', async () => {
+    await assert.rejects(
+      () => holst.deleteObjects(BOARD_ID, Array(201).fill('x')),
+      /200/
     );
   });
 });
@@ -1299,4 +1606,998 @@ after(async function () {
   }
   const { browserManager } = await import('../src/cdp.js');
   await browserManager._destroyContext().catch(() => {});
+});
+
+// ---------------------------------------------------------------------------
+// holst_measure_text — read-only canvas measurement
+// ---------------------------------------------------------------------------
+
+describe('holst_measure_text', skip, () => {
+  it('measures a known font', async () => {
+    try {
+      const r = await timed('measure_text (Arial)', () =>
+        holst.measureText(BOARD_ID, { text: 'Hello world', fontSize: 16, fontFamily: 'Arial' })
+      )();
+      assert.equal(r.ok, true, 'measureText returns ok');
+      assert.ok(r.widthPx > 0, `widthPx > 0, got ${r.widthPx}`);
+      assert.equal(r.lines.length, 1, 'single line input → one line entry');
+      assert.ok(r.heightPx > 0, `heightPx > 0, got ${r.heightPx}`);
+      console.log(`  measure_text Arial 16px "Hello world": ${JSON.stringify(r)}`);
+    } catch (e) {
+      assert.match(e.message, /font not found/, `expected a result or font-not-found, got: ${e.message}`);
+      assert.match(e.message, /Available/, 'font-not-found error lists available fonts');
+      console.log(`  measure_text: Arial unavailable on this board. ${e.message}`);
+    }
+  });
+
+  it('errors on unknown font', async () => {
+    await assert.rejects(
+      () =>
+        holst.measureText(BOARD_ID, {
+          text: 'Hello',
+          fontSize: 16,
+          fontFamily: 'NoSuchFontXYZ123',
+        }),
+      (err) => {
+        assert.match(err.message, /font not found|Available/i);
+        return true;
+      }
+    );
+  });
+
+  it('multiline height sums line heights', async () => {
+    const r = await holst.measureText(BOARD_ID, {
+      text: 'a\nb\nc',
+      fontSize: 16,
+      fontFamily: 'Inter',
+    });
+    assert.equal(r.ok, true, 'measureText returns ok');
+    assert.equal(r.lines.length, 3, 'three lines');
+    assert.equal(r.heightPx, 3 * r.lineHeightPx, 'heightPx is lineHeightPx × line count');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// holst_set_z_order — placement vs absolute zIndex, scoped to same-parent siblings
+// ---------------------------------------------------------------------------
+
+describe('holst_set_z_order', skip, () => {
+  const Z_BASE = 70000;
+  let r1, r2, r3, frameRes, f1, f2;
+
+  before(async () => {
+    // Root-level fixtures: 3 stickers (parentId null).
+    const batch = await holst.addObjects(BOARD_ID, [
+      { type: 'sticker', x: Z_BASE, y: Z_BASE, width: 192, height: 192, text: `z-root-a ${Date.now()}` },
+      { type: 'sticker', x: Z_BASE + 200, y: Z_BASE, width: 192, height: 192, text: `z-root-b ${Date.now()}` },
+      { type: 'sticker', x: Z_BASE + 400, y: Z_BASE, width: 192, height: 192, text: `z-root-c ${Date.now()}` },
+    ]);
+    assert.ok(batch.ok, 'root stickers batch created');
+    [r1, r2, r3] = batch.created.map((c) => c.id);
+    createdIds.push(r1, r2, r3);
+
+    // Frame + 2 stickers explicitly parented to it.
+    frameRes = await holst.addFrame(BOARD_ID, {
+      labelText: 'Z-order frame ' + Date.now(),
+      x: Z_BASE,
+      y: Z_BASE + 400,
+      width: 1000,
+      height: 800,
+    });
+    assert.ok(frameRes.ok, 'frame created');
+    createdIds.push(frameRes.id);
+
+    const inBatch = await holst.addObjects(BOARD_ID, [
+      { type: 'sticker', x: Z_BASE + 50, y: Z_BASE + 450, width: 192, height: 192, parentId: frameRes.id, text: `z-frame-a ${Date.now()}` },
+      { type: 'sticker', x: Z_BASE + 300, y: Z_BASE + 450, width: 192, height: 192, parentId: frameRes.id, text: `z-frame-b ${Date.now()}` },
+    ]);
+    assert.ok(inBatch.ok, 'frame stickers batch created');
+    [f1, f2] = inBatch.created.map((c) => c.id);
+    createdIds.push(f1, f2);
+
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard after z-order fixtures');
+  });
+
+  /** Server-truth read-back of { id, parentId, zIndex } for the given ids. */
+  async function readZ(...ids) {
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    return ids.map((id) => {
+      const obj = findObjectById(content.content, id);
+      assert.ok(obj, `object ${id} present in server-persisted content`);
+      return { id, parentId: obj.parentId != null ? obj.parentId : null, zIndex: obj.zIndex };
+    });
+  }
+
+  /**
+   * Global board max zIndex from server truth. All z_order assertions are
+   * RELATIVE to live board state — never hardcoded — so leftover objects on
+   * the shared e2e board cannot cause drift flakes.
+   */
+  async function boardMaxZ() {
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    return objectsToArray(content.content).reduce(
+      (m, o) => (typeof o.zIndex === 'number' && Number.isFinite(o.zIndex) && o.zIndex > m ? o.zIndex : m),
+      0
+    );
+  }
+
+  /**
+   * Server-truth z-scope of `id`: its own zIndex plus the zIndexes of ALL
+   * same-parent siblings (leftover board objects included — they are
+   * siblings too whenever parentId matches).
+   */
+  async function readZScope(id) {
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const objs = objectsToArray(content.content);
+    const self = objs.find((o) => o.id === id);
+    assert.ok(self, `object ${id} present in server-persisted content`);
+    const parentId = self.parentId != null ? self.parentId : null;
+    const zs = objs
+      .filter((o) => o.id !== id && (o.parentId != null ? o.parentId : null) === parentId)
+      .map((o) => o.zIndex)
+      .filter((z) => typeof z === 'number' && Number.isFinite(z));
+    return { parentId, selfZ: self.zIndex, siblingZs: zs };
+  }
+
+  it('front at root: zIndex === root-sibling max + 1', async () => {
+    // Expected value computed from live state BEFORE the move: leftover root
+    // objects are siblings too, so the whole root scope must be considered.
+    // Fixture order guarantees r1 is not the strict root max at this point,
+    // so including/excluding self in the max yields the same target.
+    const pre = await readZScope(r1);
+    assert.equal(pre.parentId, null, 'root sticker has null parentId before front');
+    const expectedZ = Math.max(pre.selfZ, ...pre.siblingZs) + 1;
+
+    const res = await timed('set_z_order front (root)', () =>
+      holst.setZOrder(BOARD_ID, r1, { placement: 'front' })
+    )();
+    assert.equal(res.ok, true, 'setZOrder returns ok');
+    assert.equal(res.id, r1);
+    assert.equal(res.parentId, null, 'root sticker has null parentId');
+    assert.equal(typeof res.previousZIndex, 'number', 'previousZIndex is a sane number');
+    assert.equal(res.placement, 'front');
+
+    const post = await readZScope(r1);
+    assert.equal(post.parentId, null, 'still root-level after front');
+    assert.equal(
+      post.selfZ,
+      expectedZ,
+      `front zIndex ${post.selfZ} === root-sibling max + 1 (${expectedZ})`
+    );
+  });
+
+  it('back at root: zIndex === root-sibling min - 1', async () => {
+    // After the front test r1 sits at the strict root max, so the back target
+    // is min(remaining root siblings) - 1 — identical whether the
+    // implementation includes or excludes the moved object.
+    const pre = await readZScope(r1);
+    assert.ok(pre.siblingZs.length >= 2, 'root siblings present');
+    const expectedZ = Math.min(...pre.siblingZs) - 1;
+
+    const res = await holst.setZOrder(BOARD_ID, r1, { placement: 'back' });
+    assert.equal(res.ok, true, 'setZOrder returns ok');
+    assert.equal(res.placement, 'back');
+
+    const post = await readZScope(r1);
+    assert.equal(
+      post.selfZ,
+      expectedZ,
+      `back zIndex ${post.selfZ} === root-sibling min - 1 (${expectedZ})`
+    );
+  });
+
+  it('absolute zIndex is persisted verbatim', async () => {
+    // Relative to live board state: far above the current board max so no
+    // later 'front' can naturally reach it. The +1_000_000 gap preserves the
+    // original scoping discrimination without a hardcoded threshold.
+    const absZ = (await boardMaxZ()) + 1_000_000;
+    const res = await holst.setZOrder(BOARD_ID, r2, { zIndex: absZ });
+    assert.equal(res.ok, true, 'setZOrder returns ok');
+    assert.equal(res.placement, null, 'placement is null in absolute mode');
+    const [b] = await readZ(r2);
+    assert.equal(b.zIndex, absZ, 'absolute zIndex read back from server');
+  });
+
+  it('front inside frame: zIndex === frame-sibling max + 1 (scoped, not global)', async () => {
+    // Both scoping discriminators computed from live state: a frame-scoped
+    // implementation must produce frameMax + 1; an unscoped one would produce
+    // globalMax + 1. They differ because the absolute test parked r2 at
+    // boardMax + 1_000_000. Fixture order guarantees f1 is not the strict
+    // frame max before the move.
+    const pre = await readZScope(f1);
+    const frameMax = Math.max(pre.selfZ, ...pre.siblingZs);
+    const globalMax = await boardMaxZ();
+
+    const res = await timed('set_z_order front (frame)', () =>
+      holst.setZOrder(BOARD_ID, f1, { placement: 'front' })
+    )();
+    assert.equal(res.ok, true, 'setZOrder returns ok');
+    assert.equal(res.parentId, frameRes.id, 'parent is the frame');
+
+    const [s1, s2] = await readZ(f1, f2);
+    assert.equal(s1.parentId, frameRes.id, 's1 parent is the frame');
+    assert.equal(s2.parentId, frameRes.id, 's2 parent is the frame');
+    assert.equal(
+      s1.zIndex,
+      frameMax + 1,
+      `frame zIndex ${s1.zIndex} === frame-sibling max ${frameMax} + 1`
+    );
+    if (frameMax !== globalMax) {
+      assert.notEqual(
+        s1.zIndex,
+        globalMax + 1,
+        `frame-scoped front (${s1.zIndex}) must NOT equal global board max + 1 (${globalMax + 1})`
+      );
+    }
+  });
+
+  it('rejects placement and zIndex together / neither', async () => {
+    await assert.rejects(
+      () => holst.setZOrder(BOARD_ID, r1, { placement: 'front', zIndex: 5 }),
+      /either/,
+      'both placement+zIndex rejected'
+    );
+    await assert.rejects(
+      () => holst.setZOrder(BOARD_ID, r1, {}),
+      /either/,
+      'neither placement nor zIndex rejected'
+    );
+  });
+
+  it('rejects unknown object', async () => {
+    await assert.rejects(
+      () =>
+        holst.setZOrder(BOARD_ID, '00000000-0000-4000-8000-000000000000', { placement: 'front' }),
+      /not found/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runs and borderRadius (styled Slate text + shape corner radius)
+// ---------------------------------------------------------------------------
+
+describe('runs and borderRadius', skip, () => {
+  const createdIds = [];
+
+  after(async function () {
+    for (const id of createdIds) {
+      await holst.deleteObject(BOARD_ID, id).catch(() => {});
+    }
+    await reloadFromServer();
+  });
+
+  /** Page-eval read of a document's Slate tree (editors map first, doc entry as fallback). */
+  async function readDocTree(docId) {
+    const { browserManager } = await import('../src/cdp.js');
+    const session = await browserManager.getSession({
+      path: `/board/${BOARD_ID}`,
+      waitForBoard: true,
+      boardId: BOARD_ID,
+    });
+    try {
+      return await session.evaluate(`(() => {
+        const docId = ${JSON.stringify(docId)};
+        const sds = window.ds.store.objectBuilder.singleDocumentStore;
+        let ed = null;
+        try { ed = sds.editors && typeof sds.editors.get === 'function' ? sds.editors.get(docId) : null; } catch (e) {}
+        if (ed && Array.isArray(ed.children)) {
+          return { via: 'editors', json: JSON.stringify(ed.children) };
+        }
+        const ent = window.ds.yPersistence.yDoc.getMap('documents').get(docId);
+        let raw = null;
+        try { raw = ent && typeof ent.toJSON === 'function' ? ent.toJSON() : null; } catch (e) {}
+        return { via: 'documents', json: typeof raw === 'string' ? raw : raw == null ? null : JSON.stringify(raw) };
+      })()`);
+    } finally {
+      await session.release();
+    }
+  }
+
+  /** Flatten a Slate value (JSON string or array) to its text leaves. */
+  function slateLeaves(json) {
+    let tree = null;
+    try {
+      tree = typeof json === 'string' ? JSON.parse(json) : json;
+    } catch (e) {
+      return null;
+    }
+    if (!Array.isArray(tree)) return null;
+    const out = [];
+    const walk = (nodes) => {
+      for (const n of nodes || []) {
+        if (n && typeof n === 'object' && typeof n.text === 'string') out.push(n);
+        else if (n && typeof n === 'object') walk(n.children);
+      }
+    };
+    walk(tree);
+    return out;
+  }
+
+  it('sticker with runs: styled leaves survive server reload', async () => {
+    const res = await timed('add_sticker runs', () =>
+      holst.addSticker(BOARD_ID, {
+        runs: [{ text: 'red ', color: '#ff0000', bold: true }, { text: 'plain' }],
+        x: 71000,
+        y: 71000,
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.ok(res.ok, 'addSticker returns ok');
+    assert.ok(res.documentId, 'runs creation returns documentId');
+
+    await reloadFromServer();
+    const read = await readDocTree(res.documentId);
+    const leaves = slateLeaves(read && read.json);
+    assert.ok(leaves, `slate tree read back (via ${read && read.via}: ${JSON.stringify(read && read.json)})`);
+    assert.equal(leaves.length, 2, `two leaves, got: ${JSON.stringify(leaves)}`);
+    assert.equal(leaves[0].bold, true, 'leaf0 bold persisted');
+    assert.equal(leaves[0].color, 16711680, 'leaf0 color persisted as integer 0xff0000');
+    assert.ok(!leaves[1].bold && !leaves[1].color, 'leaf1 has no bold/color marks');
+
+    // SOFT: report the exact stored props (italic/underline/strikethrough naming check)
+    console.log('  [probe] sticker runs leaves:', JSON.stringify(leaves));
+  });
+
+  it('update_text with runs: text survives; mark props reported', async () => {
+    const add = await holst.addSticker(BOARD_ID, {
+      text: 'before runs update',
+      x: 71500,
+      y: 71500,
+    });
+    createdIds.push(add.id);
+
+    const res = await timed('update_text runs', () =>
+      holst.updateText(BOARD_ID, add.id, {
+        runs: [
+          { text: 'B', bold: true },
+          { text: 'I', italic: true },
+          { text: 'U', underline: true },
+          { text: 'S', strikethrough: true },
+        ],
+      })
+    )();
+    assert.ok(res.ok, 'updateText returns ok');
+    assert.equal(res.id, add.id);
+
+    await reloadFromServer();
+    const docId = res.documentId || add.documentId;
+    const read = await readDocTree(docId);
+    const leaves = slateLeaves(read && read.json);
+
+    // HARD: all four run texts survived the round-trip.
+    assert.ok(leaves, `slate tree read back (via ${read && read.via}: ${JSON.stringify(read && read.json)})`);
+    const joined = leaves.map((l) => l.text).join('');
+    assert.ok(
+      joined.includes('B') && joined.includes('I') && joined.includes('U') && joined.includes('S'),
+      `all four run texts survived, got: "${joined}"`
+    );
+
+    // HARD: bold path on the bold run.
+    const boldLeaf = leaves.find((l) => l.text === 'B');
+    assert.ok(boldLeaf, 'bold run present');
+    assert.equal(boldLeaf.bold, true, 'bold mark persisted');
+
+    // SOFT: report which mark props persisted (prop-name verification).
+    console.log('  [probe] update_text runs leaves:', JSON.stringify(leaves));
+    console.log(
+      '  [probe] observed mark prop names:',
+      JSON.stringify([...new Set(leaves.flatMap((l) => Object.keys(l).filter((k) => k !== 'text')))])
+    );
+  });
+
+  it('add_shape borderRadius 24 persists flat field', async () => {
+    const res = await timed('add_shape borderRadius', () =>
+      holst.addShape(BOARD_ID, {
+        text: 'BR24',
+        x: 72000,
+        y: 72000,
+        width: 200,
+        height: 80,
+        borderRadius: 24,
+      })
+    )();
+    createdIds.push(res.id);
+    assert.ok(res.ok, 'addShape returns ok');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, res.id);
+    assert.ok(obj, 'shape found after reload');
+    assert.equal(obj.borderRadius, 24, 'borderRadius persisted');
+  });
+
+  it('add_shape borderRadius clamped to min(w,h)/2 + flag', async () => {
+    const res = await holst.addShape(BOARD_ID, {
+      text: 'BRclamp',
+      x: 72200,
+      y: 72200,
+      width: 100,
+      height: 48,
+      borderRadius: 100,
+    });
+    createdIds.push(res.id);
+    assert.equal(res.borderRadiusClamped, true, 'clamped flag returned');
+
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, res.id);
+    assert.ok(obj, 'shape found after reload');
+    assert.equal(obj.borderRadius, 24, 'borderRadius clamped to min(100,48)/2');
+  });
+
+  it('rejects text + runs together', async () => {
+    await assert.rejects(
+      () =>
+        holst.addSticker(BOARD_ID, {
+          text: 'plain',
+          runs: [{ text: 'styled' }],
+          x: 72400,
+          y: 72400,
+        }),
+      /either text or runs/
+    );
+    await assert.rejects(
+      () => holst.updateText(BOARD_ID, 'some-id', { text: 'plain', runs: [{ text: 'styled' }] }),
+      /either text or runs/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// holst_screenshot
+// ---------------------------------------------------------------------------
+
+describe('holst_screenshot', skip, () => {
+  const shotIds = [];
+
+  after(async function () {
+    for (const id of shotIds) {
+      await holst.deleteObject(BOARD_ID, id).catch(() => {});
+    }
+    if (shotIds.length > 0) {
+      await reloadFromServer();
+    }
+  });
+
+  it('plain screenshot returns jpeg bytes with sane dims', async () => {
+    const res = await timed('screenshot plain', () => holst.screenshotBoard(BOARD_ID))();
+
+    assert.ok(res.__image, 'has __image payload');
+    assert.equal(res.__image.mimeType, 'image/jpeg');
+    assert.ok(res.__image.data.length > 1000, `base64 payload substantial (${res.__image.data.length} chars)`);
+    assert.ok(res.bytes > 1000, `bytes > 1000, got ${res.bytes}`);
+    assert.ok(Number.isFinite(res.width) && res.width > 0, `width > 0, got ${res.width}`);
+    assert.ok(Number.isFinite(res.height) && res.height > 0, `height > 0, got ${res.height}`);
+    assert.ok(
+      res.restored === null || res.restored === true,
+      `restored is null|true when no bbox was applied, got ${res.restored}`
+    );
+  });
+
+  it('bbox around a created sticker fits the camera and restores it', async () => {
+    const st = await holst.addSticker(BOARD_ID, {
+      text: 'screenshot bbox target ' + Date.now(),
+      x: 70000,
+      y: 70000,
+    });
+    shotIds.push(st.id);
+
+    const pad = 300;
+    const res = await timed('screenshot bbox', () =>
+      holst.screenshotBoard(BOARD_ID, {
+        bbox: {
+          x1: 70000 - pad,
+          y1: 70000 - pad,
+          x2: 70000 + 192 + pad,
+          y2: 70000 + 192 + pad,
+        },
+      })
+    )();
+
+    assert.ok(res.bytes > 1000, `bytes > 1000, got ${res.bytes}`);
+    assert.ok(res.applied, 'applied camera reported');
+    assert.ok(res.applied.zoom > 0, `applied.zoom > 0, got ${res.applied.zoom}`);
+    assert.deepEqual(res.applied.center, { x: 70000 + 96, y: 70000 + 96 });
+    assert.equal(res.restored, true, `camera restored, got ${JSON.stringify(res.restored)}`);
+  });
+
+  it('png decodes to clip dims × dpr (retina check)', async () => {
+    const res = await holst.screenshotBoard(BOARD_ID, { format: 'png' });
+
+    assert.equal(res.__image.mimeType, 'image/png');
+    assert.ok(res.bytes > 1000, `bytes > 1000, got ${res.bytes}`);
+
+    const buf = Buffer.from(res.__image.data, 'base64');
+    const dims = holst.decodeBitmapDims(buf);
+    assert.ok(dims, 'PNG IHDR decodes');
+    assert.equal(dims.width, res.width, 'decoded width matches reported width');
+    assert.equal(dims.height, res.height, 'decoded height matches reported height');
+
+    const expectedW = Math.round(res.canvasRect.width * res.dpr);
+    const expectedH = Math.round(res.canvasRect.height * res.dpr);
+    assert.equal(res.width, expectedW, `png width = clip×dpr (dpr=${res.dpr})`);
+    assert.equal(res.height, expectedH, `png height = clip×dpr (dpr=${res.dpr})`);
+  });
+
+  it('fresh: true reopens the context mid-suite and still captures', async () => {
+    const st = await holst.addSticker(BOARD_ID, {
+      text: 'fresh shot target ' + Date.now(),
+      x: 72000,
+      y: 72000,
+    });
+    shotIds.push(st.id);
+    await holst.moveObject(BOARD_ID, st.id, { x: 72100, y: 72100 });
+
+    const res = await timed('screenshot fresh', () =>
+      holst.screenshotBoard(BOARD_ID, { fresh: true })
+    )();
+
+    assert.ok(res.bytes > 1000, `bytes > 1000, got ${res.bytes}`);
+    assert.ok(res.width > 0 && res.height > 0, 'sane dims after context reopen');
+
+    // The reopened context keeps working for subsequent reads.
+    const content = await holst.getBoardContent(BOARD_ID);
+    assert.ok(findObjectById(content.content, st.id), 'board readable after fresh reopen');
+  });
+
+  it('rejects invalid bbox (x2 < x1)', async () => {
+    await assert.rejects(
+      () =>
+        holst.screenshotBoard(BOARD_ID, { bbox: { x1: 100, y1: 0, x2: 0, y2: 100 } }),
+      /x2 > x1/
+    );
+  });
+
+  it('rejects bad format', async () => {
+    await assert.rejects(
+      () => holst.screenshotBoard(BOARD_ID, { format: 'gif' }),
+      /format must be "jpeg" or "png"/
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 5.1: native-first creation (objectsService.add) + native-first write
+// patches (objectsService.update with the direct-Y fallback guarantee).
+// ---------------------------------------------------------------------------
+
+describe('native creation (svc.add)', skip, () => {
+  it('addSticker creates via objectsService: native flag + finite zIndex readback', async () => {
+    const res = await timed('add_sticker (native)', () =>
+      holst.addSticker(BOARD_ID, {
+        text: 'native creation ' + Date.now(),
+        x: 80000 + Math.random() * 500,
+        y: 80000 + Math.random() * 500,
+      })
+    )();
+    createdIds.push(res.id);
+
+    assert.ok(res.ok, 'addSticker returns ok');
+    assert.equal(res.native, true, 'svc.add path must report native:true');
+    assert.ok(Number.isFinite(res.zIndex), `zIndex is a finite number (fractional ok), got ${res.zIndex}`);
+    assert.ok(res.id, 'returns object id');
+    assert.ok(res.documentId, 'returns documentId');
+  });
+});
+
+describe('repaint proxy: native resize updates the app model', skip, () => {
+  it('resize of an svc-created object lands in ds.getState AND the yDoc', async () => {
+    const st = await holst.addSticker(BOARD_ID, {
+      text: 'repaint proxy ' + Date.now(),
+      x: 80500 + Math.random() * 500,
+      y: 80500 + Math.random() * 500,
+    });
+    createdIds.push(st.id);
+
+    const rr = await timed('resize_object (native)', () =>
+      holst.resizeObject(BOARD_ID, st.id, { width: 300 })
+    )();
+    assert.ok(rr.ok, 'resizeObject returns ok');
+    assert.equal(rr.native, true, 'svc-created object is alive → native update');
+
+    // Read in the SAME live session — the proxy check is about the app model.
+    const { browserManager } = await import('../src/cdp.js');
+    const session = await browserManager.getSession({
+      path: `/board/${BOARD_ID}`,
+      waitForBoard: true,
+      boardId: BOARD_ID,
+    });
+    let check;
+    try {
+      check = await session.evaluate(`(() => {
+        const id = ${JSON.stringify(st.id)};
+        const ds = window.ds;
+        let modelWidth = null;
+        try {
+          if (typeof ds.getState === 'function') {
+            const st = ds.getState(id);
+            modelWidth = st ? st.width : null;
+          }
+        } catch (e) {}
+        let yWidth = null;
+        const bs = ds.backendService;
+        if (bs.yKeyValues && typeof bs.yKeyValues.get === 'function') {
+          const ent = bs.yKeyValues.get(id);
+          if (ent && typeof ent.length === 'number' && typeof ent.get === 'function') {
+            for (let i = ent.length - 1; i >= 0; i--) {
+              const p = ent.get(i);
+              if (p && p.key === 'width') { yWidth = p.val; break; }
+            }
+          }
+        } else {
+          const om = bs.yThrottleBackend.backend.objectsMap;
+          const ent = om.get(id);
+          yWidth = ent && typeof ent.get === 'function' ? ent.get('width') : (ent ? ent.width : null);
+        }
+        return { modelWidth, yWidth };
+      })()`);
+    } finally {
+      await session.release();
+    }
+    assert.equal(check.modelWidth, 300, 'app model updated (the repaint proxy)');
+    assert.equal(check.yWidth, 300, 'yDoc carries the patched width');
+  });
+});
+
+describe('direct-Y fallback for legacy objects', skip, () => {
+  it('addObjects-created sticker is not alive → resize goes direct-Y (native:false) and persists', async () => {
+    const stamp = Date.now();
+    const batch = await holst.addObjects(BOARD_ID, [
+      { type: 'sticker', x: 81000 + Math.random() * 500, y: 81000 + Math.random() * 500, width: 192, height: 192, text: `legacy resize ${stamp}` },
+    ]);
+    assert.ok(batch.ok, 'addObjects returns ok');
+    const id = batch.created[0].id;
+    createdIds.push(id);
+
+    const rr = await holst.resizeObject(BOARD_ID, id, { width: 300 });
+    assert.ok(rr.ok, 'resizeObject returns ok');
+    assert.equal(rr.native, false, 'legacy backendService.add objects are not alive → direct-Y fallback');
+    assert.equal(rr.converged, true, 'fallback converged');
+    assert.equal(rr.appliedCount, 1, 'the fallback transact applied the patch');
+
+    await holst.flushBoard(BOARD_ID);
+    await reloadFromServer();
+    const content = await holst.getBoardContent(BOARD_ID);
+    const obj = findObjectById(content.content, id);
+    assert.ok(obj, 'legacy-created sticker still present');
+    assert.equal(obj.width, 300, 'direct-Y fallback width persisted to server');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 5.2: per-board page pool (Design A — one context, coexisting pages)
+// ---------------------------------------------------------------------------
+
+const BOARD_B_ID = 'aaaaaaaa-0000-4000-8000-000000000002'; // used READ-ONLY here
+
+describe('page pool (Design A)', skip, () => {
+  const cdp = () => import('../src/cdp.js');
+  const getSessionFor = async (boardId) => {
+    const { browserManager } = await cdp();
+    return browserManager.getSession({ path: `/board/${boardId}`, waitForBoard: true, boardId });
+  };
+
+  before(async () => {
+    // True cold-start measurement: earlier suites may have left board pages
+    // pooled (the pool's whole point) — drop the context so the first A
+    // acquire below pays the full launch + board load.
+    if (!shouldRun) return;
+    const { browserManager } = await cdp();
+    await browserManager._destroyContext().catch(() => {});
+  });
+
+  it('reuses the pooled page for the same board (marker survives release)', async () => {
+    const t0 = Date.now();
+    const a1 = await getSessionFor(BOARD_ID);
+    timings['pool: first A acquire (cold)'] = Date.now() - t0;
+    await a1.evaluate('(() => { window.__poolMarker = 1; return true; })()');
+    await a1.release();
+
+    const t1 = Date.now();
+    const a2 = await getSessionFor(BOARD_ID);
+    timings['pool: reuse A acquire'] = Date.now() - t1;
+    const marker = await a2.evaluate('window.__poolMarker');
+    assert.equal(marker, 1, 'same page reused — no reload between releases');
+    await a2.release();
+  });
+
+  it('switch A→B (read-only)→A keeps page state (no context destroy)', async () => {
+    const t0 = Date.now();
+    const b = await getSessionFor(BOARD_B_ID);
+    timings['pool: switch to B'] = Date.now() - t0;
+    await b.evaluate('(() => { window.__poolMarkerB = 1; return true; })()');
+    await b.release();
+
+    const t1 = Date.now();
+    const a = await getSessionFor(BOARD_ID);
+    timings['pool: switch back to A'] = Date.now() - t1;
+    const marker = await a.evaluate('window.__poolMarker');
+    assert.equal(marker, 1, 'A page survived the B round-trip');
+    await a.release();
+  });
+
+  it('third A acquire stays functional when LRU eviction removed it (poolSize=1)', async () => {
+    const { browserManager } = await cdp();
+    const keyA = `board:${BOARD_ID}`;
+    const keyB = `board:${BOARD_B_ID}`;
+    const originalSize = process.env.HOLST_POOL_SIZE;
+    process.env.HOLST_POOL_SIZE = '1';
+    try {
+      // Touch A (back to idle), then force B to re-insert under cap=1 so the
+      // real LRU path evicts A.
+      const a1 = await getSessionFor(BOARD_ID);
+      await a1.release();
+
+      const bEntry = browserManager._pool.get(keyB);
+      assert.ok(bEntry, 'B still pooled from the previous test');
+      await bEntry.page.close();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(browserManager._pool.has(keyB), false, 'dead B page evicted from pool');
+
+      const b = await getSessionFor(BOARD_B_ID);
+      assert.ok(browserManager._pool.has(keyB), 'B re-inserted');
+      assert.equal(
+        browserManager._pool.has(keyA),
+        false,
+        'A evicted by the real LRU when B was inserted at cap=1'
+      );
+      await b.release();
+
+      console.log('  pool: A was evicted (poolSize=1) — third acquire must recreate it');
+      const a2 = await getSessionFor(BOARD_ID);
+      const ready = await a2.evaluate('(() => !!window.ds?.yPersistence?.yDoc?.share)()');
+      assert.equal(ready, true, 'A fully ready after eviction + recreation');
+      await a2.release();
+    } finally {
+      if (originalSize === undefined) delete process.env.HOLST_POOL_SIZE;
+      else process.env.HOLST_POOL_SIZE = originalSize;
+    }
+  });
+
+  it('default slot still serves non-board paths', async () => {
+    const { browserManager } = await cdp();
+    const s = await browserManager.getSession({ path: '/' });
+    const path = await s.evaluate('location.pathname');
+    await s.release();
+    assert.equal(typeof path, 'string');
+    // The SPA client-redirects '/' to /w/<workspace>/recent — any served
+    // route proves the shared default slot is functional.
+    assert.ok(path.startsWith('/'), `SPA served a route on the default slot, got: ${path}`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// policy (blast-radius env layer) — enforced at the MCP server boundary
+// (src/server.js) before dispatch, so these tests drive src/policy.js against
+// the live board id and verify real reads/writes around the denials.
+// ---------------------------------------------------------------------------
+
+describe('policy (blast-radius env layer)', skip, () => {
+  const POLICY_VARS = ['HOLST_READ_ONLY', 'HOLST_RW_BOARD_IDS', 'HOLST_RO_BOARD_IDS', 'HOLST_MAX_DUMP_BYTES'];
+  let savedPolicyEnv;
+
+  before(async () => {
+    if (!shouldRun) return;
+    savedPolicyEnv = POLICY_VARS.map((k) => [k, process.env[k]]);
+  });
+
+  after(() => {
+    if (!shouldRun || !savedPolicyEnv) return;
+    for (const [k, v] of savedPolicyEnv) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it('write on a board in HOLST_RO_BOARD_IDS → denied, read still works, content unchanged', async () => {
+    const policy = await import('../src/policy.js');
+    process.env.HOLST_RO_BOARD_IDS = BOARD_ID;
+    try {
+      const before = await holst.getBoardContent(BOARD_ID);
+
+      const verdict = policy.checkWriteAllowed(policy.getPolicy(), BOARD_ID);
+      assert.equal(verdict.allowed, false, 'write must be denied on an RO-listed board');
+      const clientVisible = `Error: ${verdict.reason}`;
+      assert.match(clientVisible, /HOLST_RO_BOARD_IDS/, `client sees: ${clientVisible}`);
+
+      const summary = await holst.getBoardSummary(BOARD_ID);
+      assert.ok(summary.summary.includes('# Доска'), 'read on the RO board still works');
+
+      const after = await holst.getBoardContent(BOARD_ID);
+      assert.equal(countObjects(after.content), countObjects(before.content), 'no object was created');
+    } finally {
+      delete process.env.HOLST_RO_BOARD_IDS;
+    }
+  });
+
+  it('HOLST_READ_ONLY=1 denies add_sticker on any board', async () => {
+    const policy = await import('../src/policy.js');
+    process.env.HOLST_READ_ONLY = '1';
+    try {
+      assert.equal(policy.classifyTool('holst_add_sticker'), 'write');
+      const verdict = policy.checkWriteAllowed(policy.getPolicy(), BOARD_ID);
+      assert.equal(verdict.allowed, false);
+      const clientVisible = `Error: ${verdict.reason}`;
+      assert.match(clientVisible, /HOLST_READ_ONLY/, `client sees: ${clientVisible}`);
+
+      const read = await holst.searchBoardText(BOARD_ID, 'a');
+      assert.ok(Array.isArray(read), 'reads unaffected under READ_ONLY');
+    } finally {
+      delete process.env.HOLST_READ_ONLY;
+    }
+  });
+
+  it('policy env unset → write allowed and actually lands on the board (regression)', async () => {
+    const policy = await import('../src/policy.js');
+    assert.deepEqual(policy.getPolicy(), {
+      readOnly: false,
+      rwIds: [],
+      roIds: [],
+      maxDumpBytes: 2_000_000,
+    });
+    assert.deepEqual(policy.checkWriteAllowed(policy.getPolicy(), BOARD_ID), { allowed: true });
+
+    const res = await holst.addSticker(BOARD_ID, {
+      text: 'policy regression ' + Date.now(),
+      x: 85000 + Math.random() * 500,
+      y: 85000 + Math.random() * 500,
+    });
+    assert.ok(res.ok, 'addSticker works with policy env unset');
+    createdIds.push(res.id);
+  });
+
+  it('HOLST_MAX_DUMP_BYTES caps get_board_content with a guidance error', async () => {
+    const policy = await import('../src/policy.js');
+    process.env.HOLST_MAX_DUMP_BYTES = '10';
+    try {
+      const content = await holst.getBoardContent(BOARD_ID);
+      assert.throws(
+        () => policy.limitDump(content, { maxBytes: policy.getPolicy().maxDumpBytes }),
+        (e) => {
+          assert.match(e.message, /HOLST_MAX_DUMP_BYTES=10/);
+          assert.match(e.message, /holst_search_text/);
+          return true;
+        },
+        'live board dump must exceed the 10-byte cap'
+      );
+    } finally {
+      delete process.env.HOLST_MAX_DUMP_BYTES;
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// get_board_content token economy (0.13.0): default strips + shaping modes
+// ---------------------------------------------------------------------------
+
+describe('holst_get_board_content token economy', skip, () => {
+  const BBOX_X = 97000;
+
+  it('default dump strips delete-events-metaStore; includeDeleteEvents:true restores it', async () => {
+    const full = await holst.getBoardContent(BOARD_ID, { includeDeleteEvents: true });
+    const def = await holst.getBoardContent(BOARD_ID);
+
+    assert.ok(
+      full.content['delete-events-metaStore'] !== undefined,
+      'delete-audit store present with includeDeleteEvents:true'
+    );
+    assert.equal(def.content['delete-events-metaStore'], undefined, 'delete-audit store stripped by default');
+
+    const defBytes = JSON.stringify(def).length;
+    const fullBytes = JSON.stringify(full).length;
+    console.log(`  bytes: default=${defBytes}, includeDeleteEvents=${fullBytes} (audit delta ${fullBytes - defBytes}B)`);
+    assert.ok(defBytes < fullBytes, `default (${defBytes}B) must be smaller than full raw (${fullBytes}B)`);
+  });
+
+  it('positionsOnly: smaller than default, objects carry id/type/position, no text fields, docs empty', async () => {
+    const def = await holst.getBoardContent(BOARD_ID);
+    const shaped = await holst.getBoardContent(BOARD_ID, { positionsOnly: true });
+
+    const defBytes = JSON.stringify(def).length;
+    const shapedBytes = JSON.stringify(shaped).length;
+    const pct = ((1 - shapedBytes / defBytes) * 100).toFixed(1);
+    console.log(`  bytes: positionsOnly=${shapedBytes} vs default=${defBytes} (−${pct}%)`);
+    assert.ok(shapedBytes < defBytes, `positionsOnly (${shapedBytes}B) must be smaller than default (${defBytes}B)`);
+
+    const entries = objectsToArray(shaped.content);
+    assert.ok(entries.length > 0, 'board has objects');
+    for (const o of entries) {
+      assert.ok(o.id, 'every object has id');
+      assert.ok(o.type, 'every object has type');
+      assert.ok(
+        o.position && Number.isFinite(o.position.x) && Number.isFinite(o.position.y),
+        `object ${o.id} has finite position`
+      );
+      assert.equal(o.documentId, undefined, `object ${o.id} has no documentId`);
+      assert.equal(o.text, undefined, `object ${o.id} has no text field`);
+    }
+    assert.deepEqual(shaped.content.documents, {}, 'documents stripped entirely');
+  });
+
+  it('bbox: sticker found in a tight region, absent from a far region; docs re-trimmed', async () => {
+    const st = await holst.addSticker(BOARD_ID, {
+      text: 'bbox probe ' + Date.now(),
+      x: BBOX_X,
+      y: BBOX_X,
+    });
+    createdIds.push(st.id);
+    const flush = await holst.flushBoard(BOARD_ID);
+    assert.ok(flush.ok, 'flushBoard after bbox probe sticker');
+
+    const near = await holst.getBoardContent(BOARD_ID, {
+      bbox: { x1: BBOX_X - 10, y1: BBOX_X - 10, x2: BBOX_X + 202, y2: BBOX_X + 202 },
+    });
+    assert.ok(findObjectById(near.content, st.id), 'sticker inside the tight bbox');
+    assert.ok(
+      Object.keys(near.content.documents).every((docId) =>
+        objectsToArray(near.content).some((o) => o.documentId === docId)
+      ),
+      'every document in a bbox response is referenced by a surviving object'
+    );
+
+    const far = await holst.getBoardContent(BOARD_ID, {
+      bbox: {
+        x1: BBOX_X + 100000,
+        y1: BBOX_X + 100000,
+        x2: BBOX_X + 101000,
+        y2: BBOX_X + 101000,
+      },
+    });
+    assert.equal(findObjectById(far.content, st.id), null, 'sticker absent from a far-away region');
+
+    const both = await holst.getBoardContent(BOARD_ID, {
+      positionsOnly: true,
+      bbox: { x1: BBOX_X - 10, y1: BBOX_X - 10, x2: BBOX_X + 202, y2: BBOX_X + 202 },
+    });
+    const shaped = findObjectById(both.content, st.id);
+    assert.ok(shaped, 'positionsOnly + bbox combine');
+    assert.equal(shaped.documentId, undefined, 'combined mode still strips text fields');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3: holst_doctor / holst_reference (live)
+// ---------------------------------------------------------------------------
+
+describe('holst_doctor (live)', skip, () => {
+  it('passes all global checks without boardId (auth is valid on this machine)', async () => {
+    const res = await holst.doctor();
+    for (const c of res.checks) {
+      assert.equal(c.pass, true, `${c.name}: ${c.detail}`);
+    }
+    assert.equal(res.ok, true);
+    assert.equal(res.verdict, 'healthy');
+    assert.equal(res.recommendation, null);
+    assert.deepEqual(
+      res.checks.map((c) => c.name),
+      ['config', 'profile', 'browser', 'auth', 'native', 'gapi']
+    );
+  });
+
+  it('with boardId: board check passes and reports a non-negative object count', async () => {
+    const res = await holst.doctor(BOARD_ID);
+    const board = res.checks.find((c) => c.name === 'board');
+    assert.ok(board, 'board check present');
+    assert.equal(board.pass, true, board?.detail);
+    const m = String(board.detail).match(/(\d+) objects/);
+    assert.ok(m, `detail carries an object count: ${board?.detail}`);
+    assert.ok(Number(m[1]) >= 0);
+    assert.equal(res.verdict, 'healthy');
+  });
+});
+
+describe('holst_reference (live)', skip, () => {
+  it('returns markdown over 1000 chars', async () => {
+    const { buildReference } = await import('../src/reference.js');
+    const md = buildReference();
+    assert.equal(typeof md, 'string');
+    assert.ok(md.length > 1000);
+    assert.ok(md.includes('## Цвета'));
+  });
 });

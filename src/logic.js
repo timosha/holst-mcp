@@ -46,6 +46,43 @@ export function createBoardCache() {
   };
 }
 
+const GAPI_CACHE_DEFAULT_TTL_MS = 60_000;
+
+export function createGapiCache(ttlMs = GAPI_CACHE_DEFAULT_TTL_MS) {
+  const _cache = new Map(); // `${tokenHash}|${url}` → { data, expires }
+
+  return {
+    get(url, tokenHash) {
+      const key = `${tokenHash}|${url}`;
+      const entry = _cache.get(key);
+      if (!entry) return null;
+      if (Date.now() > entry.expires) {
+        _cache.delete(key);
+        return null;
+      }
+      return entry.data;
+    },
+
+    set(url, tokenHash, data) {
+      _cache.set(`${tokenHash}|${url}`, { data, expires: Date.now() + ttlMs });
+    },
+
+    clear() {
+      _cache.clear();
+    },
+
+    get size() {
+      return _cache.size;
+    },
+
+    /** Test helper: simulate time passage. */
+    _advanceTime(url, tokenHash, ms) {
+      const entry = _cache.get(`${tokenHash}|${url}`);
+      if (entry) entry.expires -= ms;
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

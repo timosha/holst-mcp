@@ -5,6 +5,9 @@ export const DEFAULT_HOLST_BASE_URL = 'https://app.holst.so';
 export const DEFAULT_BROWSER_TIMEOUT_MS = 180_000;
 export const DEFAULT_BROWSER_LOGIN_WAIT_MS = 150_000;
 export const DEFAULT_BROWSER_USER_DATA_DIR = join(tmpdir(), 'holst-mcp-browser-profile');
+export const DEFAULT_POOL_SIZE = 2;
+export const DEFAULT_POOL_TTL_MS = 120_000;
+export const DEFAULT_GAPI_CACHE_TTL_MS = 60_000;
 
 function trimTrailingSlash(value) {
   return value.replace(/\/+$/, '');
@@ -40,6 +43,9 @@ export function getHolstConfig() {
     browserUserDataDir: process.env.HOLST_BROWSER_USER_DATA_DIR || DEFAULT_BROWSER_USER_DATA_DIR,
     browserTimeoutMs: readPositiveIntEnv('HOLST_BROWSER_TIMEOUT_MS', DEFAULT_BROWSER_TIMEOUT_MS),
     browserLoginWaitMs: readPositiveIntEnv('HOLST_BROWSER_LOGIN_WAIT_MS', DEFAULT_BROWSER_LOGIN_WAIT_MS),
+    poolSize: readPositiveIntEnv('HOLST_POOL_SIZE', DEFAULT_POOL_SIZE),
+    poolTtlMs: readPositiveIntEnv('HOLST_POOL_TTL_MS', DEFAULT_POOL_TTL_MS),
+    gapiCacheTtlMs: readPositiveIntEnv('HOLST_GAPI_CACHE_TTL_MS', DEFAULT_GAPI_CACHE_TTL_MS),
     browserExecutablePath: process.env.HOLST_BROWSER_EXECUTABLE_PATH || undefined,
     // Headless is the resting mode: a visible window is opened only for the
     // interactive login dance (see cdp.js). Set HOLST_BROWSER_HEADLESS=false

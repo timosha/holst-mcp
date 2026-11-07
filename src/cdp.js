@@ -1,7 +1,9 @@
 // Playwright-backed browser adapter for Holst.so.
-// Maintains a persistent Chromium context (BrowserManager singleton) so that
-// repeated tool calls reuse the same browser + page instead of launching a
-// fresh instance every time.
+// Maintains a persistent Chromium context (BrowserManager singleton) with a
+// per-board PAGE POOL (Design A): every board lives on its own coexisting
+// page inside ONE browser context, so switching boards reuses live pages
+// instead of destroying the context. Non-board paths ('/') share a single
+// 'default' page with the historical single-page semantics.
 
 import { mkdirSync, readFileSync, readlinkSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -34,6 +36,21 @@ function acquireProfileLock(userDataDir) {
       profileChains.delete(userDataDir);
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Generic single-flight: one factory run per key; concurrent callers share
+// the same promise. The map entry self-cleans after settlement.
+// ---------------------------------------------------------------------------
+
+export function singleFlight(inflight, key, factory) {
+  const existing = inflight.get(key);
+  if (existing) return existing;
+  const p = (async () => factory())().finally(() => {
+    if (inflight.get(key) === p) inflight.delete(key);
+  });
+  inflight.set(key, p);
+  return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,15 +206,84 @@ async function waitForBoardReady(page, timeoutMs, boardId) {
 }
 
 // ---------------------------------------------------------------------------
-// SessionHandle — lightweight wrapper around the persistent page.
-// Calling .release() does NOT close the browser; it signals the caller is
-// done and resets the idle timer.
+// Page pool bookkeeping (unit-tested with fake pages; no Playwright needed).
+// Pool: Map<key, entry>, key = 'board:<boardId>' | 'default'.
+// Entry: { page, key, url, busy, lastUsed, ttlTimer, pageErrors }.
+// ---------------------------------------------------------------------------
+
+export function poolKeyFor({ boardId } = {}) {
+  return boardId ? `board:${boardId}` : 'default';
+}
+
+export function makePoolEntry(page, key, url) {
+  return {
+    page,
+    key,
+    url,
+    busy: 0,
+    lastUsed: Date.now(),
+    ttlTimer: null,
+    pageErrors: [],
+  };
+}
+
+export function clearTtl(entry) {
+  if (entry.ttlTimer) {
+    clearTimeout(entry.ttlTimer);
+    entry.ttlTimer = null;
+  }
+}
+
+export function evictIfNeeded(pool, cap, closeFn) {
+  const boardEntries = [];
+  for (const entry of pool.values()) {
+    if (entry.key !== 'default') boardEntries.push(entry);
+  }
+  if (boardEntries.length <= cap) return null;
+  const idle = boardEntries
+    .filter((e) => e.busy === 0)
+    .sort((a, b) => a.lastUsed - b.lastUsed);
+  const victim = idle[0];
+  if (!victim) return null;
+  if (pool.get(victim.key) === victim) pool.delete(victim.key);
+  clearTtl(victim);
+  closeFn(victim);
+  return victim;
+}
+
+export function armTtl(pool, entry, ttlMs, closeFn) {
+  clearTtl(entry);
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
+  entry.ttlTimer = setTimeout(() => {
+    entry.ttlTimer = null;
+    if (entry.busy !== 0) return;
+    if (pool.get(entry.key) !== entry) return;
+    pool.delete(entry.key);
+    closeFn(entry);
+  }, ttlMs);
+  if (entry.ttlTimer && typeof entry.ttlTimer.unref === 'function') {
+    entry.ttlTimer.unref();
+  }
+}
+
+export function clearPool(pool) {
+  for (const entry of pool.values()) {
+    clearTtl(entry);
+  }
+  pool.clear();
+}
+
+// ---------------------------------------------------------------------------
+// SessionHandle — lightweight wrapper around a pooled (or detached) page.
+// Calling .release() does NOT close the browser; it decrements the pool
+// entry's busy count and arms its idle-TTL timer.
 // ---------------------------------------------------------------------------
 
 export class SessionHandle {
-  constructor(manager, page) {
+  constructor(manager, page, entry = null) {
     this._manager = manager;
     this._page = page;
+    this._entry = entry;
     this._released = false;
   }
 
@@ -206,7 +292,7 @@ export class SessionHandle {
     try {
       return await this._page.evaluate(expression);
     } catch (error) {
-      this._manager._markBroken(error);
+      this._manager._markBroken(error, this._entry);
       throw new Error(`JS exception: ${error.message}`);
     }
   }
@@ -214,12 +300,18 @@ export class SessionHandle {
   async navigate(url, { waitUntil = 'load', timeout } = {}) {
     if (this._released) throw new Error('SessionHandle already released');
     await this._page.goto(url, { waitUntil, timeout });
+    if (this._entry) this._entry.url = url;
+  }
+
+  async screenshot(opts) {
+    if (this._released) throw new Error('SessionHandle already released');
+    return this._page.screenshot(opts);
   }
 
   async release() {
     if (this._released) return;
     this._released = true;
-    this._manager._onSessionReleased();
+    this._manager._onSessionReleased(this._entry);
   }
 }
 
@@ -227,32 +319,38 @@ export class SessionHandle {
 export const BrowserSession = SessionHandle;
 
 // ---------------------------------------------------------------------------
-// BrowserManager — singleton that owns the persistent Chromium context.
+// BrowserManager — singleton that owns the persistent Chromium context and
+// the per-board page pool inside it.
 // ---------------------------------------------------------------------------
 
 export class BrowserManager {
   constructor() {
     this._context = null;
-    this._page = null;
+    this._page = null; // first page of a fresh launch, claimed by its creator
     this._currentUrl = null;
     this._authVerified = false;
     this._idleTimer = null;
     this._activeCount = 0;
     this._broken = false;
-    // Manager-level promise chain to serialise getSession setup.
-    this._setupChain = Promise.resolve();
+    // Page pool: key -> entry (see makePoolEntry).
+    this._pool = new Map();
+    // Per-key single-flight for pool creates; global single-flight for launch.
+    this._poolInflight = new Map();
+    this._launchInflight = new Map();
+    this._registryNetActive = false;
     this._processExitRegistered = false;
   }
 
   /**
-   * Acquire a session handle. The browser is launched lazily on the first
-   * call and reused thereafter. Navigation only happens when the requested
-   * path differs from the current URL.
+   * Acquire a session handle. Board requests (`boardId` set) map to a
+   * dedicated pooled page keyed `board:<boardId>`; everything else shares the
+   * single 'default' page. Pool hits reuse the live page (no reload); misses
+   * create a new page in the SAME browser context (launching it first if
+   * needed — auth probe / SingletonLock cleanup / login window flow are
+   * unchanged).
    *
-   * Concurrent getSession() calls are serialised: only one launch/navigation
-   * runs at a time. The profile lock is held only during setup (launch +
-   * navigate + auth/board waits), then released — evaluate() calls on the
-   * shared page are naturally queued by Playwright.
+   * Concurrent getSession() calls for the same key share one create
+   * (single-flight); different keys proceed concurrently on distinct pages.
    *
    * @param {{path?: string, waitForBoard?: boolean, boardId?: string}} opts
    * @returns {Promise<SessionHandle>}
@@ -260,90 +358,182 @@ export class BrowserManager {
   async getSession({ path = '/', waitForBoard = false, boardId } = {}) {
     this._cancelIdleTimer();
 
-    // Serialise setup via a promise chain. Each call appends itself and
-    // awaits the previous one, ensuring only one launch/navigation at a time.
-    let setupDone;
-    const prevChain = this._setupChain;
-    this._setupChain = new Promise((resolve) => {
-      setupDone = resolve;
-    });
-    await prevChain;
+    if (this._broken) {
+      await this._destroyContext();
+      this._broken = false;
+    }
 
     const config = getHolstConfig();
-    const releaseLock = await acquireProfileLock(config.browserUserDataDir);
+    const key = poolKeyFor({ boardId });
+    const url = buildHolstUrl(path);
 
-    try {
-      // If the browser is broken or not running, reset and relaunch.
-      if (this._broken || !this._context || !this._page) {
-        await this._destroyContext();
-        this._broken = false;
-      }
-
-      if (this._context) {
-        // Browser already running — navigate if path differs.
-        const targetUrl = buildHolstUrl(path);
-        if (this._currentUrl !== targetUrl) {
-          // When switching between board pages, the Holst SPA's Yjs module
-          // keeps its internal type registry across navigations and even
-          // across new pages in the same context. The only reliable fix
-          // is to destroy the entire browser context and create a fresh
-          // one — this loads Yjs from scratch with a clean type registry.
-          const isBoardSwitch =
-            (this._currentUrl?.includes('/board/') && targetUrl.includes('/board/')) ||
-            (!this._currentUrl?.includes('/board/') && targetUrl.includes('/board/'));
-
-          if (isBoardSwitch) {
-            await this._destroyContext();
-            // Fall through to the "no context" branch below, which will
-            // create a fresh context + page at the target URL.
-          } else {
-            await this._navigateTo(targetUrl);
+    // 1. Pool hit.
+    const pooled = this._takePooledEntry(key);
+    if (pooled) {
+      const navigatedAway =
+        typeof pooled.page.url === 'function' && !String(pooled.page.url()).includes(pooled.url);
+      if (!navigatedAway) {
+        clearTtl(pooled);
+        pooled.busy++;
+        pooled.lastUsed = Date.now();
+        try {
+          if (key === 'default' && pooled.url !== url) {
+            await pooled.page
+              .goto('about:blank', { waitUntil: 'load', timeout: config.browserTimeoutMs })
+              .catch(() => {});
+            await this._loadPage(pooled.page, url);
+            pooled.url = url;
           }
+          if (waitForBoard) {
+            await waitForBoardReady(pooled.page, config.browserTimeoutMs, boardId);
+          }
+          this._activeCount++;
+          return new SessionHandle(this, pooled.page, pooled);
+        } catch (error) {
+          this._evictEntry(pooled);
+          pooled.busy = Math.max(0, pooled.busy - 1);
+          throw error;
         }
       }
+      this._evictEntry(pooled);
+    }
 
-      if (!this._context) {
-        // Fresh launch (either first call or after board-switch destroy).
-        // Includes the login-on-demand dance: headless by default, a visible
-        // window is opened only when the profile has no Holst session.
-        await this._launchAuthenticated(config, path);
-      }
-
-      // Board readiness is always checked (even on reuse) when requested.
-      if (waitForBoard) {
-        await waitForBoardReady(this._page, config.browserTimeoutMs, boardId);
-      }
-
+    // 2. Pool miss: single-flight create per key.
+    try {
+      const entry = await singleFlight(this._poolInflight, key, () =>
+        this._createPoolEntry(config, { key, path, url, waitForBoard, boardId })
+      );
+      entry.busy++;
+      entry.lastUsed = Date.now();
       this._activeCount++;
-      return new SessionHandle(this, this._page);
+      return new SessionHandle(this, entry.page, entry);
     } catch (error) {
-      this._broken = true;
+      // RCA (probe 2026-10-28): the Yjs type registry proved PER-PAGE (boards
+      // coexist healthy in one context), so this net should never fire — but
+      // if a FRESH board page's ready gate fails with a registry-style error,
+      // destroy the context and retry ONCE on the legacy single-page path
+      // (pool bypassed for this call).
+      if (!this._registryNetActive && /already defined|Type/.test(String(error?.message || error))) {
+        this._registryNetActive = true;
+        try {
+          return await this._getSessionLegacy(config, { path, url, waitForBoard, boardId });
+        } finally {
+          this._registryNetActive = false;
+        }
+      }
       throw error;
-    } finally {
-      releaseLock();
-      setupDone();
     }
   }
 
-  // -- internal: navigate ---------------------------------------------------
+  // -- internal: pool -------------------------------------------------------
 
-  async _navigateTo(url, { forceReload = false } = {}) {
-    const config = getHolstConfig();
-    if (forceReload) {
-      // Navigate to about:blank first to destroy the SPA's JS context
-      // (including Yjs documents), then navigate to the target URL.
-      // This prevents "Type already defined" errors when switching boards.
-      await this._page.goto('about:blank', { waitUntil: 'load', timeout: config.browserTimeoutMs });
+  _takePooledEntry(key) {
+    const entry = this._pool.get(key);
+    if (!entry) return null;
+    if (typeof entry.page.isClosed === 'function' && entry.page.isClosed()) {
+      this._evictEntry(entry);
+      return null;
     }
-    await this._page.goto(url, { waitUntil: 'load', timeout: config.browserTimeoutMs });
+    return entry;
+  }
+
+  async _createPoolEntry(config, { key, path, url, waitForBoard, boardId }) {
+    const page = await this._acquirePage(config, path, url);
+    const entry = makePoolEntry(page, key, url);
+    this._attachPageListeners(entry);
+    this._pool.set(key, entry);
+    evictIfNeeded(this._pool, config.poolSize, (victim) => this._evictEntry(victim));
+    if (waitForBoard) {
+      try {
+        await waitForBoardReady(page, config.browserTimeoutMs, boardId);
+      } catch (error) {
+        const registry = (entry.pageErrors || []).find((t) => /already defined/.test(t));
+        this._evictEntry(entry);
+        throw registry
+          ? new Error(`Holst board ${boardId} Yjs registry error: ${registry}`)
+          : error;
+      }
+    }
+    return entry;
+  }
+
+  // -- internal: page acquisition --------------------------------------------
+
+  async _acquirePage(config, path, url) {
+    let page = null;
+    await singleFlight(this._launchInflight, 'launch', async () => {
+      if (!this._context || (typeof this._context.isClosed === 'function' && this._context.isClosed())) {
+        await this._destroyContext();
+        await this._launchAuthenticated(config, path);
+      }
+      if (this._page) {
+        page = this._page;
+        this._page = null;
+        this._currentUrl = null;
+      }
+    });
+    if (page) return page;
+    if (!this._context) {
+      throw new Error('Holst browser launch failed');
+    }
+    page = await this._context.newPage();
+    await this._loadPage(page, url);
+    return page;
+  }
+
+  async _loadPage(page, url) {
+    const config = getHolstConfig();
+    await page.goto(url, { waitUntil: 'load', timeout: config.browserTimeoutMs });
     try {
-      await this._page.waitForLoadState('networkidle', {
+      await page.waitForLoadState('networkidle', {
         timeout: Math.min(25_000, Math.max(5_000, config.browserTimeoutMs)),
       });
     } catch {
       // SPA may keep long-lived connections.
     }
-    this._currentUrl = url;
+  }
+
+  _attachPageListeners(entry) {
+    entry.page.on('close', () => {
+      if (this._pool.get(entry.key) === entry) {
+        this._pool.delete(entry.key);
+        clearTtl(entry);
+      }
+    });
+    entry.page.on('pageerror', (error) => {
+      entry.pageErrors.push(String(error?.message || error));
+    });
+  }
+
+  _closePage(page) {
+    try {
+      const p = page.close();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
+  }
+
+  _evictEntry(entry) {
+    if (this._pool.get(entry.key) === entry) {
+      this._pool.delete(entry.key);
+    }
+    clearTtl(entry);
+    this._closePage(entry.page);
+  }
+
+  async _getSessionLegacy(config, { path, url, waitForBoard, boardId }) {
+    await this._destroyContext();
+    this._broken = false;
+    const page = await this._acquirePage(config, path, url);
+    try {
+      if (waitForBoard) {
+        await waitForBoardReady(page, config.browserTimeoutMs, boardId);
+      }
+    } catch (error) {
+      this._closePage(page);
+      throw error;
+    }
+    this._activeCount++;
+    return new SessionHandle(this, page, null);
   }
 
   // -- internal: launch + auth ---------------------------------------------
@@ -357,6 +547,7 @@ export class BrowserManager {
    *      completes once the dance is done.
    */
   async _launchAuthenticated(config, path) {
+    const releaseLock = await acquireProfileLock(config.browserUserDataDir);
     try {
       mkdirSync(config.browserUserDataDir, { recursive: true });
       clearStaleSingletonLocks(config.browserUserDataDir);
@@ -428,13 +619,23 @@ export class BrowserManager {
       // launch dance fails; the next getSession() relaunches from scratch.
       await this._destroyContext();
       throw error;
+    } finally {
+      releaseLock();
     }
   }
 
   // -- internal: lifecycle / idle ------------------------------------------
 
-  _onSessionReleased() {
+  _onSessionReleased(entry) {
     this._activeCount = Math.max(0, this._activeCount - 1);
+    if (entry && this._pool.get(entry.key) === entry) {
+      entry.busy = Math.max(0, entry.busy - 1);
+      if (entry.busy === 0) {
+        entry.lastUsed = Date.now();
+        const { poolTtlMs } = getHolstConfig();
+        armTtl(this._pool, entry, poolTtlMs, (victim) => this._evictEntry(victim));
+      }
+    }
     if (this._activeCount === 0) {
       this._startIdleTimer();
     }
@@ -463,6 +664,7 @@ export class BrowserManager {
 
   async _destroyContext() {
     this._cancelIdleTimer();
+    clearPool(this._pool);
     const ctx = this._context;
     this._context = null;
     this._page = null;
@@ -474,7 +676,7 @@ export class BrowserManager {
     }
   }
 
-  _markBroken(error) {
+  _markBroken(error, entry) {
     const text = String(error?.message || error);
     if (
       text.includes('Target closed') ||
@@ -483,8 +685,27 @@ export class BrowserManager {
       text.includes('Target page, context or browser has been closed') ||
       text.includes('Connection closed')
     ) {
+      const pageDead = !entry || (typeof entry.page.isClosed === 'function' && entry.page.isClosed());
+      const contextAlive =
+        this._context && typeof this._context.isClosed === 'function' && !this._context.isClosed();
+      if (pageDead && contextAlive) {
+        if (entry && this._pool.get(entry.key) === entry) {
+          this._pool.delete(entry.key);
+          clearTtl(entry);
+        }
+        return;
+      }
       this._broken = true;
     }
+  }
+
+  /** Readonly status for holst_doctor: no mutation, no launch. */
+  getStatus() {
+    const contextAlive =
+      !!this._context && !(typeof this._context.isClosed === 'function' && this._context.isClosed());
+    const poolKeys = [];
+    for (const entry of this._pool.values()) poolKeys.push(entry.key);
+    return { contextAlive, poolKeys, poolSizes: poolKeys.length };
   }
 
   // -- internal: process cleanup ------------------------------------------
@@ -534,6 +755,6 @@ export async function openHolstSession({ path = '/', waitForBoard = false, board
 
   return {
     session,
-    tab: { type: 'page', url: browserManager._currentUrl },
+    tab: { type: 'page', url: buildHolstUrl(path) },
   };
 }

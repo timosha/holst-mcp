@@ -8,6 +8,7 @@ import { tmpdir, hostname } from 'node:os';
 import { join } from 'node:path';
 import {
   createBoardCache,
+  createGapiCache,
   stripTags,
   flattenBoardItems,
   findNearestSection,
@@ -18,7 +19,18 @@ import {
   resolveArrow,
 } from '../src/logic.js';
 import {
+  assertCoord,
+  assertRelativePoint,
+  assertMidwayControl,
   buildObjectFields,
+  clamp01,
+  buildSlateEditor,
+  buildArrowTexts,
+  labelSideToAnchor,
+  validateRuns,
+  runsToSlateNodes,
+  validateElbowMidwayControls,
+  computeSiblingZIndex,
   addArrow,
   addObjects,
   addShape,
@@ -28,17 +40,56 @@ import {
   moveObject,
   resizeObject,
   setColor,
+  setZOrder,
+  nativeUpdateOrPatch,
+  patchNeedsDirectY,
   frameContains,
   pickContainingFrameId,
   frameOfObject,
   arrowAutoParentId,
   getBoardContent,
   mergeRawObjects,
+  stripAuditStores,
+  dropOrphanDocuments,
+  toPositionsOnly,
+  filterObjectsByBbox,
+  validateBbox,
   foldKvEntry,
   collectRawObjects,
+  normalizeFontFamily,
+  buildFontSpec,
+  normalizeShapeType,
+  normalizeColorField,
+  SHAPE_KINDS,
+  chunkIds,
+  mergeDeleteReports,
+  clampZoom,
+  computeCameraFit,
+  decodeBitmapDims,
+  doctor,
 } from '../src/holst.js';
-import { browserManager, clearStaleSingletonLocks } from '../src/cdp.js';
-import { getHolstConfig } from '../src/config.js';
+import {
+  browserManager,
+  clearStaleSingletonLocks,
+  poolKeyFor,
+  evictIfNeeded,
+  armTtl,
+  clearTtl,
+  clearPool,
+  singleFlight,
+} from '../src/cdp.js';
+import { getHolstConfig, DEFAULT_POOL_SIZE, DEFAULT_POOL_TTL_MS } from '../src/config.js';
+import { buildReference, buildUsageDoc } from '../src/reference.js';
+import { createServer } from '../src/server.js';
+import {
+  parseIdList,
+  getPolicy,
+  classifyTool,
+  checkWriteAllowed,
+  limitDump,
+  sanitizeError,
+  DEFAULT_MAX_DUMP_BYTES,
+} from '../src/policy.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -234,9 +285,9 @@ describe('buildObjectFields', () => {
         width: 240,
         height: 48,
         extraFields: {
-          shapeType: 'round-rect',
-          fillColor: { color: 'blue6' },
-          strokeColor: { color: 'gray12' },
+          shapeType: 'roundedRectangle',
+          fillColor: { color: 'blue6', opacity: 1 },
+          strokeColor: { color: 'gray12', opacity: 1 },
           strokeWidth: 2,
           fixedSize: true,
         },
@@ -244,14 +295,145 @@ describe('buildObjectFields', () => {
       1
     );
     assert.equal(fields.type, 'shape');
-    assert.equal(fields.shapeType, 'round-rect');
-    assert.deepEqual(fields.fillColor, { color: 'blue6' });
-    assert.deepEqual(fields.strokeColor, { color: 'gray12' });
+    assert.equal(fields.shapeType, 'roundedRectangle');
+    assert.deepEqual(fields.fillColor, { color: 'blue6', opacity: 1 });
+    assert.deepEqual(fields.strokeColor, { color: 'gray12', opacity: 1 });
     assert.equal(fields.strokeWidth, 2);
     assert.equal(fields.fixedSize, true);
     assert.equal(fields.width, 240);
     assert.equal(fields.height, 48);
     assert.equal(fields.zIndex, 1);
+  });
+
+  it('shape: defaults fixedSize to true (client zod schema drops shapes without it)', () => {
+    const { fields } = buildObjectFields(
+      { type: 'shape', x: 1, y: 2, extraFields: { shapeType: 'roundedRectangle' } },
+      0
+    );
+    assert.equal(fields.fixedSize, true);
+  });
+
+  it('shape: maps legacy shapeType aliases to the client HolstShapeKind enum', () => {
+    const cases = [
+      ['round-rect', 'roundedRectangle'],
+      ['circle', 'ellipse'],
+      ['rhombus', 'diamond'],
+      ['rect', 'roundedRectangle'],
+      ['square', 'square'],
+      ['triangle', 'triangle'],
+    ];
+    for (const [legacy, expected] of cases) {
+      const { fields } = buildObjectFields(
+        { type: 'shape', x: 1, y: 2, extraFields: { shapeType: legacy } },
+        0
+      );
+      assert.equal(fields.shapeType, expected, `${legacy} -> ${expected}`);
+    }
+  });
+
+  it('shape: normalizes colors to the app {color, opacity} format (string form too)', () => {
+    const { fields } = buildObjectFields(
+      {
+        type: 'shape',
+        x: 1,
+        y: 2,
+        extraFields: { fillColor: 'blue6', strokeColor: { color: 'gray12' } },
+      },
+      0
+    );
+    assert.deepEqual(fields.fillColor, { color: 'blue6', opacity: 1 });
+    assert.deepEqual(fields.strokeColor, { color: 'gray12', opacity: 1 });
+  });
+
+  it('normalizeShapeType and normalizeColorField edge cases', () => {
+    assert.equal(normalizeShapeType('round-rect'), 'roundedRectangle');
+    assert.equal(normalizeShapeType('basic-hexagon'), 'basic-hexagon');
+    assert.equal(normalizeShapeType(undefined), undefined);
+    assert.deepEqual(normalizeColorField('blue6'), { color: 'blue6', opacity: 1 });
+    assert.deepEqual(normalizeColorField({ color: 'blue6' }), { color: 'blue6', opacity: 1 });
+    assert.deepEqual(normalizeColorField({ color: 'blue6', opacity: 0.5 }), { color: 'blue6', opacity: 0.5 });
+    assert.equal(normalizeColorField(null), null);
+    assert.deepEqual(normalizeColorField({ color: 'blue6', opacity: 1 }), { color: 'blue6', opacity: 1 });
+  });
+
+  it('SHAPE_KINDS holds the full client HolstShapeKind enum (62 kinds)', () => {
+    assert.equal(SHAPE_KINDS.size, 62);
+    for (const k of [
+      'square',
+      'roundedRectangle',
+      'ellipse',
+      'triangle',
+      'diamond',
+      'basic-hexagon',
+      'flowchart-process',
+      'flowchart-off-page-connector',
+      'bpmn-task',
+      'bpmn-message',
+    ]) {
+      assert.ok(SHAPE_KINDS.has(k), k);
+    }
+    // legacy aliases are NOT kinds themselves
+    assert.ok(!SHAPE_KINDS.has('round-rect'));
+    assert.ok(!SHAPE_KINDS.has('circle'));
+    assert.ok(!SHAPE_KINDS.has('rhombus'));
+  });
+
+  it('shape: borderRadius on roundedRectangle normalizes to square (client contract)', () => {
+    const { fields, warnings } = buildObjectFields(
+      {
+        type: 'shape',
+        x: 0,
+        y: 0,
+        extraFields: { shapeType: 'roundedRectangle', borderRadius: 24 },
+      },
+      0
+    );
+    assert.equal(fields.shapeType, 'square');
+    assert.equal(fields.borderRadius, 24);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /normalized to "square"/);
+  });
+
+  it('shape: borderRadius on square keeps the kind and warns nothing', () => {
+    const { fields, warnings } = buildObjectFields(
+      {
+        type: 'shape',
+        x: 0,
+        y: 0,
+        extraFields: { shapeType: 'square', borderRadius: 24 },
+      },
+      0
+    );
+    assert.equal(fields.shapeType, 'square');
+    assert.deepEqual(warnings, []);
+  });
+
+  it('shape: unknown kind passes but collects a soft warning', () => {
+    const { fields, warnings } = buildObjectFields(
+      { type: 'shape', x: 0, y: 0, extraFields: { shapeType: 'totally-unknown' } },
+      0
+    );
+    assert.equal(fields.shapeType, 'totally-unknown');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /not in the Holst client's HolstShapeKind enum/);
+  });
+
+  it('shape: known kinds (incl. aliases and bpmn/flowchart) warn nothing', () => {
+    for (const kind of ['square', 'bpmn-gateway', 'flowchart-merge', 'circle', 'rhombus', 'round-rect']) {
+      const { warnings } = buildObjectFields({ type: 'shape', x: 0, y: 0, extraFields: { shapeType: kind } }, 0);
+      assert.deepEqual(warnings, [], kind);
+    }
+  });
+
+  it('rejects unsupported Holst types with an actionable hint (table)', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'table', x: 0, y: 0 }, 0),
+      /table is not supported by add_objects/
+    );
+    assert.throws(
+      () => buildObjectFields({ type: 'table-cell', x: 0, y: 0 }, 0),
+      /table cells belong to their parent table/
+    );
   });
 
   it('builds a frame with labelText and fillColor from extraFields', () => {
@@ -293,7 +475,7 @@ describe('buildObjectFields', () => {
     );
     assert.equal(fields.type, 'arrow');
     assert.equal(fields.arrowType, 'straight');
-    assert.deepEqual(fields.strokeColor, { color: 'gray10' });
+    assert.deepEqual(fields.strokeColor, { color: 'gray10', opacity: 1 });
     assert.deepEqual(fields.start.objectId, 'a');
     assert.deepEqual(fields.end.objectId, 'b');
     assert.equal(text, null);
@@ -483,11 +665,11 @@ describe('buildObjectFields', () => {
       },
       0
     );
-    assert.deepEqual(fields.fillColor, { color: 'red6' });
-    assert.deepEqual(fields.strokeColor, { color: 'gray12' });
+    assert.deepEqual(fields.fillColor, { color: 'red6', opacity: 1 });
+    assert.deepEqual(fields.strokeColor, { color: 'gray12', opacity: 1 });
     assert.equal(fields.strokeWidth, 4);
-    assert.equal(fields.shapeType, 'circle');
-    assert.equal(fields.fixedSize, false);
+    assert.equal(fields.shapeType, 'ellipse', 'legacy alias circle maps to the client enum');
+    assert.equal(fields.fixedSize, false, 'caller override must win');
     assert.equal(fields.labelText, 'keep me');
   });
 
@@ -610,15 +792,15 @@ describe('buildObjectFields', () => {
         0
       );
       assert.equal(fields.shapeType, 'square');
-      assert.deepEqual(fields.fillColor, { color: 'white6' });
+      assert.deepEqual(fields.fillColor, { color: 'white6', opacity: 1 });
     });
 
-    it('preserves caller-supplied shapeType', () => {
+    it('maps legacy caller-supplied shapeType to the client enum', () => {
       const { fields } = buildObjectFields(
         { type: 'shape', x: 0, y: 0, extraFields: { shapeType: 'round-rect' } },
         0
       );
-      assert.equal(fields.shapeType, 'round-rect');
+      assert.equal(fields.shapeType, 'roundedRectangle');
     });
 
     it('throws when shapeType is not a string', () => {
@@ -770,7 +952,7 @@ describe('buildObjectFields', () => {
         0
       );
       assert.equal(fields.arrowType, 'straight');
-      assert.deepEqual(fields.strokeColor, { color: 'gray10' });
+      assert.deepEqual(fields.strokeColor, { color: 'gray10', opacity: 1 });
     });
   });
 
@@ -1041,6 +1223,54 @@ describe('searchInBoardContent', () => {
 });
 
 // ---------------------------------------------------------------------------
+// createGapiCache
+// ---------------------------------------------------------------------------
+
+describe('createGapiCache', () => {
+  it('returns null for missing endpoint', () => {
+    const cache = createGapiCache();
+    assert.equal(cache.get('/gapi/current_user', 'tok1'), null);
+  });
+
+  it('stores and retrieves data within TTL', () => {
+    const cache = createGapiCache(60_000);
+    cache.set('/gapi/current_user', 'tok1', { id: 'u1' });
+    cache._advanceTime('/gapi/current_user', 'tok1', 10_000);
+    assert.deepEqual(cache.get('/gapi/current_user', 'tok1'), { id: 'u1' });
+  });
+
+  it('expires entries after TTL', () => {
+    const cache = createGapiCache(60_000);
+    cache.set('/gapi/current_user', 'tok1', { id: 'u1' });
+
+    cache._advanceTime('/gapi/current_user', 'tok1', 60_001);
+
+    assert.equal(cache.get('/gapi/current_user', 'tok1'), null);
+  });
+
+  it('isolates keys per endpoint', () => {
+    const cache = createGapiCache();
+    cache.set('/gapi/current_user', 'tok1', { id: 'u1' });
+    cache.set('/gapi/recent/channels', 'tok1', []);
+
+    assert.deepEqual(cache.get('/gapi/current_user', 'tok1'), { id: 'u1' });
+    assert.deepEqual(cache.get('/gapi/recent/channels', 'tok1'), []);
+    assert.equal(cache.get('/gapi/workspace/ws1/tree', 'tok1'), null);
+  });
+
+  it('does not serve entries across tokens', () => {
+    const cache = createGapiCache();
+    cache.set('/gapi/current_user', 'tok1', { id: 'u1' });
+
+    assert.equal(cache.get('/gapi/current_user', 'tok2'), null);
+
+    cache.set('/gapi/current_user', 'tok2', { id: 'u2' });
+    assert.deepEqual(cache.get('/gapi/current_user', 'tok1'), { id: 'u1' });
+    assert.deepEqual(cache.get('/gapi/current_user', 'tok2'), { id: 'u2' });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // createBoardCache
 // ---------------------------------------------------------------------------
 
@@ -1118,6 +1348,132 @@ describe('createBoardCache', () => {
     assert.equal(result.meta.name, 'New');
     assert.ok(result.content.objects.o2);
     assert.ok(!result.content.objects.o1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// deleteObjects helpers: chunkIds / mergeDeleteReports
+// ---------------------------------------------------------------------------
+
+describe('deleteObjects helpers', () => {
+  describe('chunkIds', () => {
+    it('splits exactly divisible id lists into full chunks', () => {
+      const ids = Array.from({ length: 20 }, (_, i) => `id-${i}`);
+      assert.deepEqual(chunkIds(ids, 10), [ids.slice(0, 10), ids.slice(10)]);
+    });
+
+    it('keeps the remainder as a smaller trailing chunk', () => {
+      const ids = Array.from({ length: 25 }, (_, i) => `id-${i}`);
+      const chunks = chunkIds(ids, 10);
+      assert.equal(chunks.length, 3);
+      assert.equal(chunks[0].length, 10);
+      assert.equal(chunks[1].length, 10);
+      assert.equal(chunks[2].length, 5);
+      assert.deepEqual(chunks.flat(), ids);
+    });
+
+    it('size 1 yields one id per chunk', () => {
+      assert.deepEqual(chunkIds(['a', 'b', 'c'], 1), [['a'], ['b'], ['c']]);
+    });
+
+    it('empty input produces no chunks (empty-array handling lives in deleteObjects)', () => {
+      assert.deepEqual(chunkIds([], 10), []);
+    });
+
+    it('rejects size < 1 and non-integer size', () => {
+      assert.throws(() => chunkIds(['a'], 0), /size must be an integer >= 1/);
+      assert.throws(() => chunkIds(['a'], -1), /size must be an integer >= 1/);
+      assert.throws(() => chunkIds(['a'], 1.5), /size must be an integer >= 1/);
+    });
+
+    it('rejects non-array ids', () => {
+      assert.throws(() => chunkIds('a,b,c', 10), /ids must be an array/);
+      assert.throws(() => chunkIds(null, 10), /ids must be an array/);
+    });
+  });
+
+  describe('mergeDeleteReports', () => {
+    it('merges mixed statuses into the right buckets with ok=false', () => {
+      const merged = mergeDeleteReports([
+        { results: [{ id: 'a', status: 'deleted' }, { id: 'b', status: 'alreadyGone' }] },
+        { results: [{ id: 'c', status: 'failed', error: 'boom' }] },
+      ]);
+      assert.equal(merged.ok, false);
+      assert.deepEqual(merged.deleted, ['a']);
+      assert.deepEqual(merged.alreadyGone, ['b']);
+      assert.deepEqual(merged.failed, ['c']);
+      assert.equal(merged.report.length, 3);
+      assert.equal(merged.report[2].error, 'boom');
+    });
+
+    it('ok=true when every id is deleted or alreadyGone', () => {
+      const merged = mergeDeleteReports([
+        { results: [{ id: 'a', status: 'deleted' }] },
+        { results: [{ id: 'b', status: 'alreadyGone' }] },
+      ]);
+      assert.equal(merged.ok, true);
+      assert.deepEqual(merged.failed, []);
+    });
+
+    it('preserves input order in report (dedup-free)', () => {
+      const entries = [
+        { id: 'x', status: 'deleted' },
+        { id: 'y', status: 'deleted' },
+        { id: 'x', status: 'alreadyGone' },
+      ];
+      const merged = mergeDeleteReports([{ results: entries }]);
+      assert.deepEqual(merged.report, entries);
+      assert.deepEqual(merged.deleted, ['x', 'y']);
+      assert.deepEqual(merged.alreadyGone, ['x']);
+    });
+
+    it('handles empty input', () => {
+      const merged = mergeDeleteReports([]);
+      assert.equal(merged.ok, true);
+      assert.deepEqual(merged.deleted, []);
+      assert.deepEqual(merged.alreadyGone, []);
+      assert.deepEqual(merged.failed, []);
+      assert.deepEqual(merged.report, []);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// computeSiblingZIndex
+// ---------------------------------------------------------------------------
+
+describe('computeSiblingZIndex', () => {
+  it('returns 0 for an empty sibling list', () => {
+    assert.equal(computeSiblingZIndex([], 'front'), 0);
+    assert.equal(computeSiblingZIndex([], 'back'), 0);
+  });
+
+  it('front = max + 1', () => {
+    assert.equal(computeSiblingZIndex([5, 3, 8], 'front'), 9);
+  });
+
+  it('back = min - 1', () => {
+    assert.equal(computeSiblingZIndex([5, 3, 8], 'back'), 2);
+  });
+
+  it('single sibling: front +1 / back -1 around it', () => {
+    assert.equal(computeSiblingZIndex([4], 'front'), 5);
+    assert.equal(computeSiblingZIndex([4], 'back'), 3);
+  });
+
+  it('duplicate zIndex values do not shift the result', () => {
+    assert.equal(computeSiblingZIndex([4, 4], 'front'), 5);
+    assert.equal(computeSiblingZIndex([4, 4], 'back'), 3);
+  });
+
+  it('negative zIndex values work', () => {
+    assert.equal(computeSiblingZIndex([-5, -2], 'front'), -1);
+    assert.equal(computeSiblingZIndex([-5, -2], 'back'), -6);
+  });
+
+  it('throws on invalid placement', () => {
+    assert.throws(() => computeSiblingZIndex([1, 2], 'middle'), /placement must be "front" or "back"/);
+    assert.throws(() => computeSiblingZIndex([1, 2], undefined), /placement must be "front" or "back"/);
   });
 });
 
@@ -1256,6 +1612,242 @@ describe('browserHeadless env parsing', () => {
 });
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Arrow label helpers: clamp01 / buildSlateEditor / buildArrowTexts /
+// validateElbowMidwayControls
+// ---------------------------------------------------------------------------
+
+describe('arrow text helpers', () => {
+  const UUID_RE = /^[0-9a-f-]{36}$/;
+
+  describe('buildSlateEditor', () => {
+    it('single line → one wrapper holding one paragraph with the line text', () => {
+      const ed = buildSlateEditor('hello');
+      assert.equal(ed.length, 1);
+      assert.equal(ed[0].type, 'wrapper');
+      assert.match(ed[0].key, UUID_RE);
+      assert.equal(ed[0].children.length, 1);
+      assert.equal(ed[0].children[0].type, 'paragraph');
+      assert.match(ed[0].children[0].key, UUID_RE);
+      assert.deepEqual(ed[0].children[0].children, [{ text: 'hello' }]);
+    });
+
+    it('multiline → one wrapper per line with matching paragraph text', () => {
+      const ed = buildSlateEditor('a\nbb\nccc');
+      assert.equal(ed.length, 3);
+      assert.deepEqual(
+        ed.map((w) => w.children[0].children[0].text),
+        ['a', 'bb', 'ccc']
+      );
+      for (const w of ed) {
+        assert.equal(w.type, 'wrapper');
+        assert.match(w.key, UUID_RE);
+        assert.equal(w.children[0].type, 'paragraph');
+        assert.match(w.children[0].key, UUID_RE);
+      }
+    });
+  });
+
+  describe('buildArrowTexts', () => {
+    it('defaults position to 0.5 and preserves text', () => {
+      const [t] = buildArrowTexts('hi');
+      assert.equal(t.position, 0.5);
+      assert.equal(t.text, 'hi');
+      assert.match(t.id, UUID_RE);
+      assert.equal(t.editor.length, 1);
+    });
+
+    it('clamps out-of-range positions', () => {
+      assert.equal(buildArrowTexts('x', 2)[0].position, 1);
+      assert.equal(buildArrowTexts('x', -1)[0].position, 0);
+    });
+
+    it('keeps 0 and 1 exactly (isFinite check, not truthiness)', () => {
+      assert.equal(buildArrowTexts('x', 0)[0].position, 0);
+      assert.equal(buildArrowTexts('x', 1)[0].position, 1);
+    });
+
+    it('writes anchor:1 exactly when a side anchor is passed', () => {
+      const [t] = buildArrowTexts('hi', 0.5, 1);
+      assert.equal(t.anchor, 1);
+      assert.deepEqual(Object.keys(t).sort(), ['anchor', 'editor', 'id', 'position', 'text']);
+      assert.equal(buildArrowTexts('hi', 0.5, -1)[0].anchor, -1);
+    });
+
+    it('omits the anchor key without an anchor (on-line label)', () => {
+      const [t] = buildArrowTexts('hi');
+      assert.deepEqual(Object.keys(t).sort(), ['editor', 'id', 'position', 'text']);
+      assert.ok(!('anchor' in buildArrowTexts('hi', 0.5, 0)[0]));
+      assert.ok(!('anchor' in buildArrowTexts('hi', 0.5, NaN)[0]));
+    });
+  });
+
+  describe('labelSideToAnchor', () => {
+    it('maps left→1, right→-1; on/undefined → undefined', () => {
+      assert.equal(labelSideToAnchor('left'), 1);
+      assert.equal(labelSideToAnchor('right'), -1);
+      assert.equal(labelSideToAnchor('on'), undefined);
+      assert.equal(labelSideToAnchor(undefined), undefined);
+    });
+
+    it('throws on anything else', () => {
+      assert.throws(() => labelSideToAnchor('top'), /labelSide must be/);
+      assert.throws(() => labelSideToAnchor(1), /labelSide must be/);
+    });
+  });
+
+  describe('validateElbowMidwayControls', () => {
+    it('normalizes { x } to { x, y: null } and { y } to { x: null, y }', () => {
+      assert.deepEqual(validateElbowMidwayControls([{ x: 5 }]), [{ x: 5, y: null }]);
+      assert.deepEqual(validateElbowMidwayControls([{ y: 7 }]), [{ x: null, y: 7 }]);
+    });
+
+    it('rejects items with both x and y', () => {
+      assert.throws(() => validateElbowMidwayControls([{ x: 5, y: 7 }]), /exactly one of x or y/);
+    });
+
+    it('rejects items with neither x nor y', () => {
+      assert.throws(() => validateElbowMidwayControls([{}]), /exactly one of x or y/);
+    });
+
+    it('rejects more than 100 items', () => {
+      const many = Array.from({ length: 101 }, () => ({ x: 1 }));
+      assert.throws(() => validateElbowMidwayControls(many), /limited to 100/);
+    });
+
+    it('rejects non-array input', () => {
+      assert.throws(() => validateElbowMidwayControls({ x: 1 }), /must be an array/);
+    });
+  });
+
+  describe('clamp01', () => {
+    it('clamps into 0..1 and falls back on non-finite input', () => {
+      assert.equal(clamp01(0.25), 0.25);
+      assert.equal(clamp01(2), 1);
+      assert.equal(clamp01(-3), 0);
+      assert.equal(clamp01(NaN), 0.5);
+      assert.equal(clamp01('nope'), 0.5);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Coordinate bounds (v0.16.0): assertCoord / assertRelativePoint /
+// assertMidwayControl + application-level fail-fast checks
+// ---------------------------------------------------------------------------
+
+describe('coordinate bounds', () => {
+  describe('assertCoord', () => {
+    it('accepts finite values within ±10000000 inclusive', () => {
+      assert.equal(assertCoord(-10000000, 'x'), -10000000);
+      assert.equal(assertCoord(0, 'x'), 0);
+      assert.equal(assertCoord(10000000, 'x'), 10000000);
+    });
+
+    it('rejects just outside the bound', () => {
+      assert.throws(
+        () => assertCoord(-10000000.001, 'start.x'),
+        /start\.x must be a finite number within ±10000000, got -10000000\.001/
+      );
+      assert.throws(
+        () => assertCoord(10000000.001, 'end.y'),
+        /end\.y must be a finite number within ±10000000, got 10000000\.001/
+      );
+    });
+
+    it('rejects NaN, Infinity and non-numbers; the message names the field', () => {
+      assert.throws(
+        () => assertCoord(NaN, 'moveObject: x'),
+        /moveObject: x must be a finite number within ±10000000, got NaN/
+      );
+      assert.throws(() => assertCoord(Infinity, 'x'), /x must be a finite number within ±10000000/);
+      assert.throws(() => assertCoord(-Infinity, 'x'), /x must be a finite number within ±10000000/);
+      assert.throws(() => assertCoord('5', 'x'), /x must be a finite number within ±10000000, got 5/);
+    });
+  });
+
+  describe('assertRelativePoint', () => {
+    it('accepts 0 and 1 inclusive', () => {
+      assert.deepEqual(assertRelativePoint({ x: 0, y: 0 }, 'rp'), { x: 0, y: 0 });
+      assert.deepEqual(assertRelativePoint({ x: 1, y: 1 }, 'rp'), { x: 1, y: 1 });
+    });
+
+    it('rejects values outside [0..1]', () => {
+      assert.throws(
+        () => assertRelativePoint({ x: -0.1, y: 0.5 }, 'start.relativePoint'),
+        /start\.relativePoint\.x must be a finite number within \[0\.\.1\], got -0\.1/
+      );
+      assert.throws(
+        () => assertRelativePoint({ x: 0.5, y: 1.1 }, 'end.relativePoint'),
+        /end\.relativePoint\.y must be a finite number within \[0\.\.1\], got 1\.1/
+      );
+    });
+
+    it('rejects non-objects and non-finite components', () => {
+      assert.throws(() => assertRelativePoint(null, 'rp'), /rp must be an object/);
+      assert.throws(() => assertRelativePoint('nope', 'rp'), /rp must be an object/);
+      assert.throws(
+        () => assertRelativePoint({ x: NaN, y: 0 }, 'rp'),
+        /rp\.x must be a finite number within \[0\.\.1\]/
+      );
+    });
+  });
+
+  describe('assertMidwayControl', () => {
+    it('midway: requires both x and y within ±10000000', () => {
+      assert.deepEqual(assertMidwayControl({ x: 1, y: 2 }, 0, 'midway'), { x: 1, y: 2 });
+      assert.throws(
+        () => assertMidwayControl({ x: 2e7, y: 0 }, 0, 'midway'),
+        /midwayMidwayControls\[0\]\.x must be a finite number within ±10000000/
+      );
+      assert.throws(
+        () => assertMidwayControl({ x: 0, y: null }, 1, 'midway'),
+        /midwayMidwayControls\[1\]\.y must be a finite number within ±10000000, got null/
+      );
+    });
+
+    it('elbow: exactly one of x/y, the other null, finite value bounded', () => {
+      assert.deepEqual(assertMidwayControl({ x: 5 }, 0, 'elbow'), { x: 5, y: null });
+      assert.deepEqual(assertMidwayControl({ y: 7 }, 0, 'elbow'), { x: null, y: 7 });
+      assert.throws(
+        () => assertMidwayControl({ x: 2e7 }, 0, 'elbow'),
+        /elbowMidwayControls\[0\]\.x must be a finite number within ±10000000/
+      );
+      assert.throws(
+        () => assertMidwayControl({ y: -2e7 }, 3, 'elbow'),
+        /elbowMidwayControls\[3\]\.y must be a finite number within ±10000000/
+      );
+      assert.throws(() => assertMidwayControl({ x: 5, y: 7 }, 0, 'elbow'), /exactly one of x or y/);
+      assert.throws(() => assertMidwayControl({}, 0, 'elbow'), /exactly one of x or y/);
+    });
+  });
+
+  it('validateElbowMidwayControls bounds the finite corridor value (one-null shape still enforced)', () => {
+    assert.deepEqual(validateElbowMidwayControls([{ x: 10000000 }]), [{ x: 10000000, y: null }]);
+    assert.throws(
+      () => validateElbowMidwayControls([{ x: 20000000 }]),
+      /elbowMidwayControls\[0\]\.x must be a finite number within ±10000000/
+    );
+    assert.throws(() => validateElbowMidwayControls([{ x: 5, y: 7 }]), /exactly one of x or y/);
+    assert.throws(() => validateElbowMidwayControls([{}]), /exactly one of x or y/);
+  });
+
+  it('buildObjectFields rejects out-of-range x/y (existing null/NaN messages unchanged)', () => {
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: 2e7, y: 0 }, 0),
+      /item\.x \(type sticker\) must be a finite number within ±10000000, got 20000000/
+    );
+    assert.throws(
+      () => buildObjectFields({ type: 'shape', x: 0, y: -2e7 }, 0),
+      /item\.y \(type shape\) must be a finite number within ±10000000/
+    );
+    assert.throws(
+      () => buildObjectFields({ type: 'sticker', x: null, y: 0 }, 0),
+      /item\.x must be a finite number, got null/
+    );
+  });
+});
+
 // Arrow anchors: computeBorderAnchor / deriveAnchorFromRelative / resolveArrow
 // ---------------------------------------------------------------------------
 //
@@ -1609,6 +2201,28 @@ describe('arrow anchoring through the write path (fake session)', () => {
     }
   });
 
+  it('add_arrow: labelSide left/right without text throws before any page eval', async () => {
+    await assert.rejects(
+      () =>
+        addArrow('board-1', {
+          start: { x: 0, y: 0 },
+          end: { x: 100, y: 0 },
+          labelSide: 'left',
+        }),
+      /labelSide left\/right requires text/
+    );
+    await assert.rejects(
+      () =>
+        addArrow('board-1', {
+          start: { x: 0, y: 0 },
+          end: { x: 100, y: 0 },
+          labelSide: 'nope',
+          text: 'hi',
+        }),
+      /labelSide must be/
+    );
+  });
+
   // T18
   it('add_objects resolves {ref} endpoints in the same batch with border anchors', async () => {
     const { calls, restore } = installFakeSession({});
@@ -1641,6 +2255,61 @@ describe('arrow anchoring through the write path (fake session)', () => {
         control: 4,
       });
       assert.ok(!('ref' in built[2].fields.start));
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_objects surfaces buildObjectFields warnings with item indexes', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      const result = await addObjects('board-1', [
+        { type: 'shape', x: 0, y: 0, extraFields: { shapeType: 'totally-unknown' } },
+        { type: 'shape', x: 10, y: 0, extraFields: { shapeType: 'roundedRectangle', borderRadius: 24 } },
+      ]);
+      assert.equal(result.warnings.length, 2);
+      assert.match(result.warnings[0], /items\[0\].*not in the Holst client's HolstShapeKind enum/);
+      assert.match(result.warnings[1], /items\[1\].*normalized to "square"/);
+      const built = JSON.parse(calls[0].match(/const built = (\[.*?\]);/s)[1]);
+      assert.equal(built[0].fields.shapeType, 'totally-unknown');
+      assert.equal(built[1].fields.shapeType, 'square');
+      assert.equal(built[1].fields.borderRadius, 24);
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_objects rejects tables with an actionable hint before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () => addObjects('board-1', [{ type: 'table', x: 0, y: 0 }]),
+        /table is not supported by add_objects/
+      );
+      assert.equal(calls.length, 0, 'must fail fast before any page evaluate');
+    } finally {
+      restore();
+    }
+  });
+
+  it('add_shape: borderRadius on roundedRectangle writes square + carries the flag', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      const result = await addShape('board-1', {
+        text: 'card',
+        x: 10,
+        y: 10,
+        shapeType: 'round-rect',
+        borderRadius: 16,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(result.borderRadiusNormalizedToSquare, true, 'legacy alias round-rect → roundedRectangle → square');
+      assert.equal(result.borderRadiusClamped, undefined, '16 < min(240,48)/2 — no clamp');
+      assert.ok(!('shapeTypeWarning' in result));
+      const write = calls.find((c) => c.includes("type: 'shape'"));
+      assert.ok(write, 'creation evaluate must carry the shape payload');
+      assert.match(write, /shapeType: "square"/);
+      assert.match(write, /borderRadius: 16/);
     } finally {
       restore();
     }
@@ -1725,6 +2394,73 @@ describe('arrow anchoring through the write path (fake session)', () => {
         /parentId\.ref must be an integer index into items/
       );
       assert.equal(calls.length, 0, 'no evaluate may run for an invalid parentId.ref');
+    } finally {
+      restore();
+    }
+  });
+
+  // coordinate bounds (v0.16.0): fail-fast before any page eval
+  it('addArrow rejects an out-of-range endpoint/relativePoint/corridor before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () => addArrow('board-1', { start: { x: 2e7, y: 0 }, end: { x: 100, y: 0 } }),
+        /addArrow: start\.x must be a finite number within ±10000000, got 20000000/
+      );
+      await assert.rejects(
+        () => addArrow('board-1', { start: { x: 0, y: 0 }, end: { x: 100, y: 0 }, elbowMidwayControls: [{ x: 2e7 }] }),
+        /elbowMidwayControls\[0\]\.x must be a finite number within ±10000000/
+      );
+      await assert.rejects(
+        () =>
+          addArrow('board-1', {
+            start: { objectId: 'obj-1', relativePoint: { x: 1.1, y: 0.5 } },
+            end: { x: 100, y: 0 },
+          }),
+        /addArrow: start\.relativePoint\.x must be a finite number within \[0\.\.1\], got 1\.1/
+      );
+      assert.equal(calls.length, 0, 'no evaluate may run for out-of-range coordinates');
+    } finally {
+      restore();
+    }
+  });
+
+  it('moveObject rejects an out-of-range position before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () => moveObject('board-1', 'obj-1', { x: 2e7, y: 0 }),
+        /moveObject: x must be a finite number within ±10000000, got 20000000/
+      );
+      await assert.rejects(
+        () => moveObject('board-1', 'obj-1', { x: 0, y: NaN }),
+        /moveObject: y must be a finite number within ±10000000, got NaN/
+      );
+      assert.equal(calls.length, 0, 'no evaluate may run for an out-of-range position');
+    } finally {
+      restore();
+    }
+  });
+
+  it('addObjects rejects an out-of-range spec/endpoint before any page eval', async () => {
+    const { calls, restore } = installFakeSession({});
+    try {
+      await assert.rejects(
+        () =>
+          addObjects('board-1', [
+            { type: 'sticker', x: 0, y: 0, text: 'ok' },
+            { type: 'shape', x: 0, y: 2e7 },
+          ]),
+        /addObjects: items\[1\]\.y must be a finite number within ±10000000, got 20000000/
+      );
+      await assert.rejects(
+        () =>
+          addObjects('board-1', [
+            { type: 'arrow', extraFields: { start: { x: -2e7, y: 0 }, end: { x: 1, y: 1 } } },
+          ]),
+        /addObjects: items\[0\]\.start\.x must be a finite number within ±10000000/
+      );
+      assert.equal(calls.length, 0, 'no evaluate may run for out-of-range specs');
     } finally {
       restore();
     }
@@ -2894,10 +3630,11 @@ describe('getBoardContent raw-Y overlay (fake session)', () => {
       const { content } = await getBoardContent('raw-old-schema-board');
       assert.equal(content.objects[OID].parentId, 'frame-1', 'raw parentId must win');
       assert.equal(content.objects[OID].type, 'sticker', 'raw fields ride along');
-      // Non-object stores pass through EXACTLY as before.
+      // Non-object stores pass through EXACTLY as before (the 0.13.0 default
+      // strips delete-events-metaStore — see the token-economy suites below).
       assert.deepEqual(content.documents, { 'doc-1': 'hello' });
       assert.deepEqual(content['task-card-statusesStore'], { 't-1': { done: false } });
-      assert.deepEqual(content['delete-events-metaStore'], { seq: 7 });
+      assert.equal(content['delete-events-metaStore'], undefined);
     } finally {
       restore();
     }
@@ -2940,7 +3677,7 @@ describe('getBoardContent raw-Y overlay (fake session)', () => {
     const base = modelBase();
     const { restore } = installContentSession({ base, schema: 'unknown', objects: {} });
     try {
-      const { content } = await getBoardContent('raw-empty-board');
+      const { content } = await getBoardContent('raw-empty-board', { includeDeleteEvents: true });
       assert.deepEqual(content, base);
     } finally {
       restore();
@@ -3104,5 +3841,1537 @@ describe('collectRawObjects reads RAW Y accessors, not the model-overridden toJS
     assert.equal(schema, 'yKeyValues');
     assert.equal(objects[OID].parentId, 'frame-2', 'last raw pair wins (fold last-wins)');
     assert.equal(objects[OID].type, 'sticker');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// measure text helpers
+// ---------------------------------------------------------------------------
+
+describe('measure text helpers', () => {
+  it('normalizeFontFamily lowercases and strips all non-alphanumerics', () => {
+    assert.equal(normalizeFontFamily('Inter'), 'inter');
+    assert.equal(normalizeFontFamily('Font Awesome 5'), 'fontawesome5');
+    assert.equal(normalizeFontFamily('"Inter Var"'), 'intervar');
+  });
+
+  it('buildFontSpec defaults to normal 400', () => {
+    assert.equal(buildFontSpec({ fontSize: 16, fontFamily: 'Inter' }), 'normal 400 16px "Inter"');
+  });
+
+  it('buildFontSpec applies bold/italic and size', () => {
+    assert.equal(
+      buildFontSpec({ fontSize: 24, fontFamily: 'Inter', bold: true, italic: true }),
+      'italic 700 24px "Inter"'
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runs helpers
+// ---------------------------------------------------------------------------
+
+describe('runs helpers', () => {
+  describe('validateRuns', () => {
+    it('accepts a valid runs array', () => {
+      const runs = [
+        { text: 'a' },
+        { text: 'b', color: '#ff0000', bold: true, italic: false, underline: false, strikethrough: false },
+      ];
+      assert.deepEqual(validateRuns(runs), runs);
+    });
+
+    it('rejects empty run text', () => {
+      assert.throws(() => validateRuns([{ text: '' }]), /non-empty/);
+    });
+
+    it('rejects missing run text', () => {
+      assert.throws(() => validateRuns([{ color: '#ff0000' }]), /non-empty/);
+    });
+
+    it('rejects bad colors (red / #fff / missing #)', () => {
+      assert.throws(() => validateRuns([{ text: 'a', color: 'red' }]), /#RRGGBB/);
+      assert.throws(() => validateRuns([{ text: 'a', color: '#fff' }]), /#RRGGBB/);
+      assert.throws(() => validateRuns([{ text: 'a', color: 'ff0000' }]), /#RRGGBB/);
+    });
+
+    it('rejects more than 50 runs', () => {
+      const runs = Array.from({ length: 51 }, () => ({ text: 'a' }));
+      assert.throws(() => validateRuns(runs), /1 and 50/);
+    });
+
+    it('rejects non-array runs', () => {
+      assert.throws(() => validateRuns('nope'), /array/);
+      assert.throws(() => validateRuns({ text: 'a' }), /array/);
+      assert.throws(() => validateRuns(null), /array/);
+    });
+
+    it('rejects total text over 2000 chars', () => {
+      assert.throws(() => validateRuns([{ text: 'a'.repeat(2001) }]), /2000/);
+    });
+
+    it('rejects non-boolean marks', () => {
+      assert.throws(() => validateRuns([{ text: 'a', bold: 'yes' }]), /bold/);
+      assert.throws(() => validateRuns([{ text: 'a', italic: 1 }]), /italic/);
+    });
+  });
+
+  describe('runsToSlateNodes', () => {
+    it('maps golden runs to Slate leaves (color → integer 0xRRGGBB)', () => {
+      assert.deepEqual(runsToSlateNodes([{ text: 'a', bold: true }, { text: 'b', color: '#ff0000' }]), [
+        { text: 'a', bold: true },
+        { text: 'b', color: 16711680 },
+      ]);
+    });
+
+    it('maps all four marks as boolean true', () => {
+      assert.deepEqual(
+        runsToSlateNodes([{ text: 'x', bold: true, italic: true, underline: true, strikethrough: true }]),
+        [{ text: 'x', bold: true, italic: true, underline: true, strikethrough: true }]
+      );
+    });
+
+    it('omits the color key when no color is set', () => {
+      const node = runsToSlateNodes([{ text: 'plain' }])[0];
+      assert.ok(!('color' in node));
+      assert.deepEqual(node, { text: 'plain' });
+    });
+
+    it('keeps 1:1 run→node mapping (no adjacent merging)', () => {
+      const nodes = runsToSlateNodes([{ text: 'a', bold: true }, { text: 'b', bold: true }]);
+      assert.equal(nodes.length, 2);
+      assert.deepEqual(nodes, [{ text: 'a', bold: true }, { text: 'b', bold: true }]);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// screenshot helpers: clampZoom / computeCameraFit / decodeBitmapDims
+// ---------------------------------------------------------------------------
+
+describe('screenshot helpers', () => {
+  describe('clampZoom', () => {
+    it('keeps values inside [0.01, 10] unchanged', () => {
+      assert.equal(clampZoom(1), 1);
+      assert.equal(clampZoom(0.01), 0.01);
+      assert.equal(clampZoom(10), 10);
+      assert.equal(clampZoom(7.258), 7.258);
+    });
+
+    it('clamps below 0.01 and above 10', () => {
+      assert.equal(clampZoom(0.0001), 0.01);
+      assert.equal(clampZoom(1129), 10);
+    });
+
+    it('falls back to 1 on non-finite input', () => {
+      assert.equal(clampZoom(NaN), 1);
+      assert.equal(clampZoom(Infinity), 1);
+      assert.equal(clampZoom('nope'), 1);
+    });
+  });
+
+  describe('computeCameraFit', () => {
+    it('golden: bbox 0,0,100,100 in 1400x900 → height-limited zoom 900/124, center 50,50', () => {
+      const fit = computeCameraFit(
+        { x1: 0, y1: 0, x2: 100, y2: 100 },
+        { width: 1400, height: 900 }
+      );
+      // w = h = 100 * (1 + 2*0.12) = 124; zoom = min(1400/124, 900/124) = 900/124
+      assert.equal(fit.w, 124);
+      assert.equal(fit.h, 124);
+      assert.ok(
+        Math.abs(fit.zoom - 900 / 124) <= 1e-12,
+        `zoom: expected ~${900 / 124}, got ${fit.zoom}`
+      );
+      assert.equal(fit.zoom, 7.258064516129032);
+      assert.deepEqual(fit.center, { x: 50, y: 50 });
+    });
+
+    it('wide bbox is width-limited', () => {
+      const fit = computeCameraFit(
+        { x1: 0, y1: 0, x2: 1000, y2: 100 },
+        { width: 1400, height: 900 }
+      );
+      // w = 1240, h = 124 → min(1400/1240 ≈ 1.129, 900/124 ≈ 7.258)
+      assert.ok(Math.abs(fit.zoom - 1400 / 1240) <= 1e-12, `got ${fit.zoom}`);
+      assert.deepEqual(fit.center, { x: 500, y: 50 });
+    });
+
+    it('tall bbox is height-limited', () => {
+      const fit = computeCameraFit(
+        { x1: 0, y1: 0, x2: 100, y2: 1000 },
+        { width: 1400, height: 900 }
+      );
+      // h = 1240 → min(1400/124 ≈ 11.29, 900/1240 ≈ 0.726)
+      assert.ok(Math.abs(fit.zoom - 900 / 1240) <= 1e-12, `got ${fit.zoom}`);
+      assert.deepEqual(fit.center, { x: 50, y: 500 });
+    });
+
+    it('clamps zoom at 10 for tiny bboxes and at 0.01 for huge ones', () => {
+      const tiny = computeCameraFit(
+        { x1: 0, y1: 0, x2: 1, y2: 1 },
+        { width: 1400, height: 900 }
+      );
+      assert.equal(tiny.zoom, 10); // raw 1400/1.24 ≈ 1129
+
+      const huge = computeCameraFit(
+        { x1: 0, y1: 0, x2: 200000, y2: 200000 },
+        { width: 1400, height: 900 }
+      );
+      assert.equal(huge.zoom, 0.01); // raw 1400/248000 ≈ 0.0056
+    });
+
+    it('respects a custom pad', () => {
+      const fit = computeCameraFit(
+        { x1: 0, y1: 0, x2: 100, y2: 100 },
+        { width: 1400, height: 900 },
+        0
+      );
+      // pad=0 → w = h = 100 → zoom = min(14, 9) = 9
+      assert.equal(fit.zoom, 9);
+    });
+  });
+
+  describe('decodeBitmapDims', () => {
+    const makePng = (width, height) => {
+      const buf = Buffer.alloc(24);
+      buf[0] = 0x89;
+      buf.write('PNG', 1, 'ascii'); // signature bytes 1..3
+      buf.writeUInt32BE(13, 8); // IHDR data length
+      buf.write('IHDR', 12, 'ascii');
+      buf.writeUInt32BE(width, 16);
+      buf.writeUInt32BE(height, 20);
+      return buf;
+    };
+
+    it('reads PNG width/height from IHDR (big-endian uint32 at 16/20)', () => {
+      const dims = decodeBitmapDims(makePng(2800, 1800));
+      assert.deepEqual(dims, { width: 2800, height: 1800 });
+    });
+
+    it('reads JPEG dims from a synthetic SOF0 marker (height @ +5, width @ +7)', () => {
+      // SOI + SOF0: FF D8 | FF C0 | len(2) | precision(1) | height(2) | width(2)
+      const buf = Buffer.from([
+        0xff, 0xd8,
+        0xff, 0xc0,
+        0x00, 0x11,
+        0x08,
+        0x00, 0x78, // height 120
+        0x01, 0xe0, // width 480
+        0x00, 0x00,
+      ]);
+      assert.deepEqual(decodeBitmapDims(buf), { width: 480, height: 120 });
+    });
+
+    it('reads JPEG dims from a progressive SOF9 marker', () => {
+      const buf = Buffer.from([
+        0xff, 0xd8,
+        0xff, 0xc9,
+        0x00, 0x11,
+        0x08,
+        0x01, 0x2c, // height 300
+        0x02, 0x58, // width 600
+        0x00, 0x00,
+      ]);
+      assert.deepEqual(decodeBitmapDims(buf), { width: 600, height: 300 });
+    });
+
+    it('returns null for garbage / empty / truncated buffers', () => {
+      assert.equal(decodeBitmapDims(Buffer.from('garbage that is definitely long enough!!')), null);
+      assert.equal(decodeBitmapDims(Buffer.alloc(0)), null);
+      assert.equal(decodeBitmapDims(Buffer.alloc(10)), null);
+      assert.equal(decodeBitmapDims(null), null);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// nativeUpdateOrPatch: native-first svc.update with the direct-Y guarantee
+// ---------------------------------------------------------------------------
+
+describe('nativeUpdateOrPatch: native-first with direct-Y guarantee (fake session)', () => {
+  // Scripted fake session: its window.ds is fully controlled per case.
+  //   alive=true  → ds.getState('st1') returns a live object and
+  //                 objectsService.update is available (it writes into the kv
+  //                 storage only when svcWrites=true, simulating convergence).
+  //   alive=false → plain legacy board (no store, no getState).
+  function makeNativeSession({ alive = true, svcWrites = true } = {}) {
+    const svcUpdates = [];
+    const transacts = [];
+    const pairs = [];
+    const kvEntry = {
+      get length() {
+        return pairs.length;
+      },
+      get(i) {
+        return pairs[i];
+      },
+      set(k, v) {
+        pairs.push({ key: k, val: v });
+      },
+    };
+    const ds = {
+      backendService: { yKeyValues: { get: (id) => (id === 'st1' ? kvEntry : null) } },
+      yPersistence: {
+        yDoc: {
+          transact(fn, origin) {
+            transacts.push({ origin });
+            fn();
+          },
+        },
+      },
+    };
+    if (alive) {
+      ds.getState = (id) => (id === 'st1' ? { type: 'sticker' } : null);
+      ds.store = {
+        objectBuilder: {
+          getApp: () => ({
+            objectsService: {
+              update: (id, patch) => {
+                svcUpdates.push({ id, patch });
+                if (svcWrites) {
+                  for (const k of Object.keys(patch)) pairs.push({ key: k, val: patch[k] });
+                }
+              },
+            },
+          }),
+        },
+      };
+    }
+    const session = {
+      evaluate: async (expr) => {
+        if (expr.includes('nativeUpdateOrPatchInPage')) {
+          globalThis.window = { ds };
+          try {
+            return await (0, eval)(expr);
+          } finally {
+            delete globalThis.window;
+          }
+        }
+        return undefined; // flushNow probes; awaitSynced polls → treated as synced
+      },
+      release: async () => {},
+    };
+    return { session, svcUpdates, transacts, pairs };
+  }
+
+  it('(a) alive + svc.update converges → native:true, converged, zero transacts', async () => {
+    const fake = makeNativeSession({ alive: true, svcWrites: true });
+    const r = await nativeUpdateOrPatch(
+      fake.session,
+      [{ id: 'st1', patch: { width: 300 } }],
+      { convergeTimeoutMs: 300 }
+    );
+    assert.equal(r.native, true);
+    assert.equal(r.converged, true);
+    assert.equal(r.missingId, null);
+    assert.equal(fake.svcUpdates.length, 1);
+    assert.deepEqual(fake.svcUpdates[0].patch, { width: 300 });
+    assert.equal(fake.transacts.length, 0, 'no direct-Y transact when the native path converges');
+  });
+
+  it('(b) alive but never converges → direct-Y fallback transact applies, native:false', async () => {
+    const fake = makeNativeSession({ alive: true, svcWrites: false });
+    const r = await nativeUpdateOrPatch(
+      fake.session,
+      [{ id: 'st1', patch: { width: 300 } }],
+      { convergeTimeoutMs: 150 }
+    );
+    assert.equal(r.native, false, 'a non-converged native attempt must not report native');
+    assert.equal(r.converged, true, 'the direct-Y fallback guarantees convergence');
+    assert.equal(fake.svcUpdates.length, 1, 'svc.update was attempted');
+    assert.equal(fake.transacts.length, 1, 'exactly one fallback transact');
+    assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+    const widthPair = [...fake.pairs].reverse().find((p) => p.key === 'width');
+    assert.equal(widthPair.val, 300, 'fallback wrote the width into raw storage');
+  });
+
+  it('(c) not alive (legacy object) → straight to direct-Y, svc never called', async () => {
+    const fake = makeNativeSession({ alive: false });
+    const r = await nativeUpdateOrPatch(
+      fake.session,
+      [{ id: 'st1', patch: { height: 120 } }],
+      { convergeTimeoutMs: 150 }
+    );
+    assert.equal(r.native, false);
+    assert.equal(r.converged, true);
+    assert.equal(fake.svcUpdates.length, 0, 'objectsService.update must not run for dead objects');
+    assert.equal(fake.transacts.length, 1);
+    assert.equal(fake.transacts[0].origin, 'WITHOUT_HISTORY');
+    const heightPair = [...fake.pairs].reverse().find((p) => p.key === 'height');
+    assert.equal(heightPair.val, 120);
+  });
+
+  it('(d) parentId in a patch routes callers to the full direct-Y path (guard)', () => {
+    assert.equal(patchNeedsDirectY({ parentId: 'frame-1' }), true);
+    assert.equal(patchNeedsDirectY({ parentId: null }), true, 'explicit null parentId is still a re-parent');
+    assert.equal(patchNeedsDirectY({ width: 10, height: 20 }), false);
+    assert.equal(patchNeedsDirectY({ position: { x: 1, y: 2 } }), false);
+    assert.equal(patchNeedsDirectY({}), false);
+    assert.equal(patchNeedsDirectY(null), false);
+  });
+
+  it('throws on empty/non-array updates before any evaluate', async () => {
+    const fake = makeNativeSession({});
+    await assert.rejects(() => nativeUpdateOrPatch(fake.session, []), /non-empty array/);
+    await assert.rejects(() => nativeUpdateOrPatch(fake.session, 'nope'), /non-empty array/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Page pool bookkeeping (Phase 5.2) — fake pages, no browser.
+// ---------------------------------------------------------------------------
+
+const poolSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function makeFakePage() {
+  const closeListeners = [];
+  return {
+    closed: false,
+    closeCalls: 0,
+    on(ev, fn) {
+      if (ev === 'close') closeListeners.push(fn);
+    },
+    async close() {
+      this.closeCalls++;
+      this.closed = true;
+      for (const fn of closeListeners) fn();
+    },
+  };
+}
+
+function makePoolEntryForTest(key, lastUsed, { busy = 0, page } = {}) {
+  return {
+    page: page || makeFakePage(),
+    key,
+    url: 'u:' + key,
+    busy,
+    lastUsed,
+    ttlTimer: null,
+    pageErrors: [],
+  };
+}
+
+describe('poolKeyFor', () => {
+  it('boards get board:<id> keys; non-board requests share the default slot', () => {
+    assert.equal(poolKeyFor({ boardId: 'b1' }), 'board:b1');
+    assert.equal(poolKeyFor({}), 'default');
+    assert.equal(poolKeyFor(), 'default');
+    assert.equal(poolKeyFor({ boardId: undefined }), 'default');
+  });
+});
+
+describe('evictIfNeeded (LRU, board slots only)', () => {
+  it('evicts the least-recently-used idle entry when board slots exceed the cap', () => {
+    const pool = new Map();
+    const a = makePoolEntryForTest('board:a', 1);
+    const b = makePoolEntryForTest('board:b', 2);
+    const c = makePoolEntryForTest('board:c', 3); // the insert under test
+    pool.set(a.key, a);
+    pool.set(b.key, b);
+    a.lastUsed = 10; // touch a → b is now the LRU
+    pool.set(c.key, c); // insert c → 3 board slots > cap 2 (insert-then-evict)
+
+    const closed = [];
+    const victim = evictIfNeeded(pool, 2, (e) => {
+      closed.push(e);
+      return e.page.close();
+    });
+
+    assert.equal(victim, b);
+    assert.equal(pool.has('board:b'), false);
+    assert.deepEqual(closed, [b]);
+    assert.equal(b.page.closeCalls, 1);
+    assert.equal(pool.get('board:a'), a);
+    assert.equal(pool.get('board:c'), c);
+  });
+
+  it('skips busy entries: the oldest idle one is evicted, the busy one survives', () => {
+    const pool = new Map();
+    const old = makePoolEntryForTest('board:old', 1);
+    const busy = makePoolEntryForTest('board:busy', 2, { busy: 1 });
+    const recent = makePoolEntryForTest('board:recent', 3);
+    pool.set(old.key, old);
+    pool.set(busy.key, busy);
+    pool.set(recent.key, recent);
+
+    const victim = evictIfNeeded(pool, 2, () => {});
+
+    assert.equal(victim, old);
+    assert.equal(pool.has('board:busy'), true, 'busy entry survives');
+    assert.equal(pool.has('board:recent'), true);
+  });
+
+  it('allows temporary overflow when every board slot is busy', () => {
+    const pool = new Map();
+    for (const k of ['board:x', 'board:y', 'board:z']) {
+      const e = makePoolEntryForTest(k, 1, { busy: 1 });
+      pool.set(k, e);
+    }
+    const victim = evictIfNeeded(pool, 2, () => {});
+    assert.equal(victim, null);
+    assert.equal(pool.size, 3, 'overflow kept until a slot frees up');
+  });
+
+  it('never counts the default slot toward the cap', () => {
+    const pool = new Map();
+    const def = makePoolEntryForTest('default', 0);
+    const a = makePoolEntryForTest('board:a', 1);
+    const b = makePoolEntryForTest('board:b', 2);
+    pool.set('default', def);
+    pool.set('board:a', a);
+    pool.set('board:b', b);
+
+    const victim = evictIfNeeded(pool, 1, () => {});
+
+    assert.equal(victim, a, 'oldest board slot evicted; default untouched');
+    assert.equal(pool.has('default'), true);
+  });
+});
+
+describe('armTtl / clearTtl', () => {
+  it('closes and removes an idle entry when the TTL fires', async () => {
+    const pool = new Map();
+    const e = makePoolEntryForTest('board:a', 1);
+    pool.set(e.key, e);
+    const closed = [];
+
+    armTtl(pool, e, 20, (x) => {
+      closed.push(x);
+      return x.page.close();
+    });
+    assert.equal(pool.has('board:a'), true, 'entry stays pooled while the timer is pending');
+
+    await poolSleep(80);
+    assert.deepEqual(closed, [e]);
+    assert.equal(pool.has('board:a'), false);
+    assert.equal(e.page.closeCalls, 1);
+    assert.equal(e.ttlTimer, null);
+  });
+
+  it('leaves a busy entry alone when the TTL fires', async () => {
+    const pool = new Map();
+    const e = makePoolEntryForTest('board:a', 1, { busy: 1 });
+    pool.set(e.key, e);
+    let closed = 0;
+
+    armTtl(pool, e, 20, () => closed++);
+    await poolSleep(60);
+
+    assert.equal(closed, 0);
+    assert.equal(pool.has('board:a'), true, 'busy entry not evicted by TTL');
+    assert.equal(e.ttlTimer, null, 'timer consumed itself; release re-arms');
+  });
+
+  it('clearTtl cancels the pending close (re-acquire clears the timer)', async () => {
+    const pool = new Map();
+    const e = makePoolEntryForTest('board:a', 1);
+    pool.set(e.key, e);
+    let closed = 0;
+
+    armTtl(pool, e, 20, () => closed++);
+    clearTtl(e);
+    await poolSleep(60);
+
+    assert.equal(closed, 0);
+    assert.equal(pool.has('board:a'), true);
+    assert.equal(e.page.closeCalls, 0);
+  });
+
+  it('re-arming replaces the previous timer (single close)', async () => {
+    const pool = new Map();
+    const e = makePoolEntryForTest('board:a', 1);
+    pool.set(e.key, e);
+    const closed = [];
+
+    armTtl(pool, e, 25, (x) => closed.push(x));
+    armTtl(pool, e, 25, (x) => closed.push(x));
+    await poolSleep(90);
+
+    assert.deepEqual(closed, [e], 'exactly one close despite two arms');
+  });
+});
+
+describe('clearPool', () => {
+  it('clears timers and entries without closing pages (the context owns them)', () => {
+    const pool = new Map();
+    const a = makePoolEntryForTest('board:a', 1);
+    const b = makePoolEntryForTest('board:b', 2);
+    pool.set(a.key, a);
+    pool.set(b.key, b);
+    armTtl(pool, a, 20, () => {});
+    armTtl(pool, b, 20, () => {});
+
+    clearPool(pool);
+
+    assert.equal(pool.size, 0);
+    assert.equal(a.ttlTimer, null);
+    assert.equal(b.ttlTimer, null);
+    assert.equal(a.page.closeCalls, 0);
+    assert.equal(b.page.closeCalls, 0);
+  });
+});
+
+describe('singleFlight', () => {
+  it('two concurrent acquires of the same key share one factory call', async () => {
+    const inflight = new Map();
+    let calls = 0;
+    const factory = async () => {
+      calls++;
+      await poolSleep(15);
+      return 'made';
+    };
+
+    const p1 = singleFlight(inflight, 'k', factory);
+    const p2 = singleFlight(inflight, 'k', factory);
+
+    assert.equal(p1, p2, 'same promise returned');
+    assert.equal(await p1, 'made');
+    assert.equal(await p2, 'made');
+    assert.equal(calls, 1);
+    assert.equal(inflight.has('k'), false, 'map self-cleans after settlement');
+  });
+
+  it('a failed flight clears the slot so the next acquire retries', async () => {
+    const inflight = new Map();
+    let calls = 0;
+
+    await assert.rejects(
+      () =>
+        singleFlight(inflight, 'k', async () => {
+          calls++;
+          throw new Error('boom');
+        }),
+      /boom/
+    );
+    const p2 = singleFlight(inflight, 'k', async () => {
+      calls++;
+      return 'ok';
+    });
+    assert.equal(await p2, 'ok');
+    assert.equal(calls, 2);
+  });
+
+  it('different keys do not share flights', async () => {
+    const inflight = new Map();
+    let calls = 0;
+    const factory = async () => {
+      calls++;
+      await poolSleep(10);
+      return calls;
+    };
+
+    const p1 = singleFlight(inflight, 'a', factory);
+    const p2 = singleFlight(inflight, 'b', factory);
+    assert.notEqual(p1, p2);
+    await p1;
+    await p2;
+    assert.equal(calls, 2);
+  });
+});
+
+describe('pool env parsing (HOLST_POOL_SIZE / HOLST_POOL_TTL_MS)', () => {
+  const ORIGINAL_SIZE = process.env.HOLST_POOL_SIZE;
+  const ORIGINAL_TTL = process.env.HOLST_POOL_TTL_MS;
+
+  afterEach(() => {
+    if (ORIGINAL_SIZE === undefined) delete process.env.HOLST_POOL_SIZE;
+    else process.env.HOLST_POOL_SIZE = ORIGINAL_SIZE;
+    if (ORIGINAL_TTL === undefined) delete process.env.HOLST_POOL_TTL_MS;
+    else process.env.HOLST_POOL_TTL_MS = ORIGINAL_TTL;
+  });
+
+  it('defaults: poolSize 2, poolTtlMs 120000', () => {
+    delete process.env.HOLST_POOL_SIZE;
+    delete process.env.HOLST_POOL_TTL_MS;
+    const cfg = getHolstConfig();
+    assert.equal(DEFAULT_POOL_SIZE, 2);
+    assert.equal(DEFAULT_POOL_TTL_MS, 120_000);
+    assert.equal(cfg.poolSize, 2);
+    assert.equal(cfg.poolTtlMs, 120_000);
+  });
+
+  it('parses env overrides', () => {
+    process.env.HOLST_POOL_SIZE = '3';
+    process.env.HOLST_POOL_TTL_MS = '5000';
+    const cfg = getHolstConfig();
+    assert.equal(cfg.poolSize, 3);
+    assert.equal(cfg.poolTtlMs, 5000);
+  });
+
+  it('rejects zero / negative / non-integer values', () => {
+    process.env.HOLST_POOL_SIZE = '0';
+    assert.throws(() => getHolstConfig(), /HOLST_POOL_SIZE/);
+    delete process.env.HOLST_POOL_SIZE;
+    process.env.HOLST_POOL_TTL_MS = '-1';
+    assert.throws(() => getHolstConfig(), /HOLST_POOL_TTL_MS/);
+    process.env.HOLST_POOL_TTL_MS = 'abc';
+    assert.throws(() => getHolstConfig(), /HOLST_POOL_TTL_MS/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// policy: parseIdList / getPolicy / checkWriteAllowed / classifyTool /
+// sanitizeError / limitDump
+// ---------------------------------------------------------------------------
+
+describe('policy', () => {
+  const POLICY_VARS = ['HOLST_READ_ONLY', 'HOLST_RW_BOARD_IDS', 'HOLST_RO_BOARD_IDS', 'HOLST_MAX_DUMP_BYTES'];
+  const ORIGINALS = Object.fromEntries(POLICY_VARS.map((k) => [k, process.env[k]]));
+
+  afterEach(() => {
+    for (const [k, v] of Object.entries(ORIGINALS)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const unsetAll = () => {
+    for (const k of POLICY_VARS) delete process.env[k];
+  };
+
+  const UUID_A = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const UUID_B = '12345678-1234-1234-1234-123456789ABC';
+  const UUID_C = 'aaaaaaaa-0000-4000-8000-000000000002';
+
+  describe('parseIdList', () => {
+    it('parses a single UUID', () => {
+      assert.deepEqual(parseIdList(UUID_A, 'VAR'), [UUID_A]);
+    });
+
+    it('parses multiple comma-separated UUIDs', () => {
+      assert.deepEqual(parseIdList(`${UUID_A},${UUID_B},${UUID_C}`, 'VAR'), [UUID_A, UUID_B, UUID_C]);
+    });
+
+    it('trims whitespace around entries', () => {
+      assert.deepEqual(
+        parseIdList(`  ${UUID_A} ,  ${UUID_B}  `, 'VAR'),
+        [UUID_A, UUID_B]
+      );
+    });
+
+    it('dedupes duplicates, case-insensitively', () => {
+      const lower = UUID_B.toLowerCase();
+      assert.equal(parseIdList(`${UUID_B},${lower}`, 'VAR').length, 1);
+      assert.deepEqual(parseIdList(`${UUID_A},${UUID_A}`, 'VAR'), [UUID_A]);
+    });
+
+    it('returns [] for undefined / null / empty / whitespace-only', () => {
+      assert.deepEqual(parseIdList(undefined, 'VAR'), []);
+      assert.deepEqual(parseIdList(null, 'VAR'), []);
+      assert.deepEqual(parseIdList('', 'VAR'), []);
+      assert.deepEqual(parseIdList('   ', 'VAR'), []);
+    });
+
+    it('throws with the var name and offending item on garbage', () => {
+      assert.throws(
+        () => parseIdList(`${UUID_A},not-a-uuid`, 'HOLST_RO_BOARD_IDS'),
+        (e) => {
+          assert.match(e.message, /HOLST_RO_BOARD_IDS/);
+          assert.match(e.message, /not-a-uuid/);
+          return true;
+        }
+      );
+      assert.throws(() => parseIdList('abc', 'HOLST_RW_BOARD_IDS'), /HOLST_RW_BOARD_IDS/);
+    });
+  });
+
+  describe('getPolicy', () => {
+    it('defaults: readOnly false, both lists empty, 2MB dump cap', () => {
+      unsetAll();
+      assert.deepEqual(getPolicy(), {
+        readOnly: false,
+        rwIds: [],
+        roIds: [],
+        maxDumpBytes: 2_000_000,
+      });
+      assert.equal(DEFAULT_MAX_DUMP_BYTES, 2_000_000);
+    });
+
+    it('READ_ONLY is on for "1"/"true" (case-insensitive)', () => {
+      for (const v of ['1', 'true', 'TRUE', 'True']) {
+        unsetAll();
+        process.env.HOLST_READ_ONLY = v;
+        assert.equal(getPolicy().readOnly, true, `HOLST_READ_ONLY=${v}`);
+      }
+    });
+
+    it('READ_ONLY is off for "0"/"false"/garbage/unset', () => {
+      for (const v of ['0', 'false', 'FALSE', 'no', 'off', 'yes-please']) {
+        unsetAll();
+        process.env.HOLST_READ_ONLY = v;
+        assert.equal(getPolicy().readOnly, false, `HOLST_READ_ONLY=${v}`);
+      }
+      unsetAll();
+      assert.equal(getPolicy().readOnly, false);
+    });
+
+    it('parses rwIds and roIds via parseIdList', () => {
+      unsetAll();
+      process.env.HOLST_RW_BOARD_IDS = UUID_A;
+      process.env.HOLST_RO_BOARD_IDS = ` ${UUID_B} , ${UUID_C} `;
+      const p = getPolicy();
+      assert.deepEqual(p.rwIds, [UUID_A]);
+      assert.deepEqual(p.roIds, [UUID_B, UUID_C]);
+    });
+
+    it('propagates parseIdList throws with the var name', () => {
+      unsetAll();
+      process.env.HOLST_RW_BOARD_IDS = 'garbage';
+      assert.throws(() => getPolicy(), /HOLST_RW_BOARD_IDS/);
+    });
+
+    it('maxDumpBytes: parses positive ints, rejects the rest', () => {
+      unsetAll();
+      process.env.HOLST_MAX_DUMP_BYTES = '5000';
+      assert.equal(getPolicy().maxDumpBytes, 5000);
+      process.env.HOLST_MAX_DUMP_BYTES = '0';
+      assert.throws(() => getPolicy(), /HOLST_MAX_DUMP_BYTES/);
+      process.env.HOLST_MAX_DUMP_BYTES = '-1';
+      assert.throws(() => getPolicy(), /HOLST_MAX_DUMP_BYTES/);
+      process.env.HOLST_MAX_DUMP_BYTES = 'abc';
+      assert.throws(() => getPolicy(), /HOLST_MAX_DUMP_BYTES/);
+    });
+
+    it('re-reads env on every call (no caching)', () => {
+      unsetAll();
+      assert.equal(getPolicy().readOnly, false);
+      process.env.HOLST_READ_ONLY = '1';
+      assert.equal(getPolicy().readOnly, true);
+    });
+  });
+
+  describe('checkWriteAllowed matrix', () => {
+    const policy = (over = {}) => ({
+      readOnly: false,
+      rwIds: [],
+      roIds: [],
+      ...over,
+    });
+
+    it('allows everything when no restrictions are set', () => {
+      assert.deepEqual(checkWriteAllowed(policy(), UUID_A), { allowed: true });
+    });
+
+    it('readOnly master denies regardless of lists', () => {
+      const v = checkWriteAllowed(policy({ readOnly: true, rwIds: [UUID_A] }), UUID_A);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /HOLST_READ_ONLY/);
+    });
+
+    it('denies a board in RO even when it is also in RW (RO wins)', () => {
+      const v = checkWriteAllowed(policy({ rwIds: [UUID_A], roIds: [UUID_A] }), UUID_A);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /HOLST_RO_BOARD_IDS/);
+    });
+
+    it('RW set + board in RW (RO empty) → allowed', () => {
+      assert.deepEqual(
+        checkWriteAllowed(policy({ rwIds: [UUID_A, UUID_B] }), UUID_B),
+        { allowed: true }
+      );
+    });
+
+    it('RW set + board not in RW → denied', () => {
+      const v = checkWriteAllowed(policy({ rwIds: [UUID_A] }), UUID_B);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /not in HOLST_RW_BOARD_IDS/);
+    });
+
+    it('RO-only list: board in RO → denied (it is read-only)', () => {
+      const v = checkWriteAllowed(policy({ roIds: [UUID_A] }), UUID_A);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /HOLST_RO_BOARD_IDS/);
+    });
+
+    it('RO-only list: board outside → denied (RO list acts as the scope)', () => {
+      const v = checkWriteAllowed(policy({ roIds: [UUID_A] }), UUID_B);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /not in HOLST_RO_BOARD_IDS/);
+    });
+
+    it('RW + RO both set: board in RW, outside RO → allowed', () => {
+      assert.deepEqual(
+        checkWriteAllowed(policy({ rwIds: [UUID_A], roIds: [UUID_B] }), UUID_A),
+        { allowed: true }
+      );
+    });
+
+    it('RW + RO both set: board outside both → denied (by the RW scope)', () => {
+      const v = checkWriteAllowed(policy({ rwIds: [UUID_A], roIds: [UUID_B] }), UUID_C);
+      assert.equal(v.allowed, false);
+      assert.match(v.reason, /not in HOLST_RW_BOARD_IDS/);
+    });
+
+    it('denies missing / malformed boardId', () => {
+      for (const bad of [undefined, null, '', 'abc', 'aaaaaaaa-0000-4000-8000-0000000000']) {
+        const v = checkWriteAllowed(policy(), bad);
+        assert.equal(v.allowed, false, `boardId=${String(bad)}`);
+        assert.match(v.reason, /boardId/);
+      }
+    });
+
+    it('matches ids case-insensitively', () => {
+      assert.deepEqual(
+        checkWriteAllowed(policy({ rwIds: [UUID_B.toLowerCase()] }), UUID_B),
+        { allowed: true }
+      );
+    });
+  });
+
+  describe('classifyTool', () => {
+    it('classifies write tools', () => {
+      assert.equal(classifyTool('holst_add_sticker'), 'write');
+      assert.equal(classifyTool('holst_delete_objects'), 'write');
+      assert.equal(classifyTool('holst_set_z_order'), 'write');
+    });
+
+    it('classifies read tools', () => {
+      assert.equal(classifyTool('holst_get_board_summary'), 'read');
+      assert.equal(classifyTool('holst_search_text'), 'read');
+      assert.equal(classifyTool('holst_flush_board'), 'read');
+    });
+
+    it('unknown names → unknown', () => {
+      assert.equal(classifyTool('holst_nope'), 'unknown');
+      assert.equal(classifyTool('holst_diagnose'), 'unknown');
+      assert.equal(classifyTool(undefined), 'unknown');
+    });
+  });
+
+  describe('sanitizeError', () => {
+    it('keeps only the first line of a multiline message', () => {
+      assert.equal(sanitizeError(new Error('line one\nline two\n  at foo')), 'line one');
+    });
+
+    it('truncates to 1000 chars and appends an ellipsis', () => {
+      const msg = 'x'.repeat(1500);
+      const out = sanitizeError(new Error(msg));
+      assert.equal(out.length, 1001);
+      assert.ok(out.endsWith('…'));
+      assert.ok(out.startsWith('x'.repeat(100) + 'x'));
+    });
+
+    it('leaves messages ≤1000 chars untouched', () => {
+      const msg = 'y'.repeat(1000);
+      assert.equal(sanitizeError(new Error(msg)), msg);
+      assert.equal(sanitizeError(new Error('short')), 'short');
+    });
+
+    it('handles string input (no .message)', () => {
+      assert.equal(sanitizeError('boom\nstack'), 'boom');
+      assert.equal(sanitizeError('plain'), 'plain');
+    });
+  });
+
+  describe('limitDump', () => {
+    it('passes content through unchanged when under the limit (same reference)', () => {
+      const content = { meta: { name: 'Board' }, content: { objects: {}, documents: {} } };
+      assert.equal(limitDump(content, { maxBytes: 10_000 }), content);
+    });
+
+    it('throws with guidance when over the limit', () => {
+      const big = { blob: 'x'.repeat(10_000) };
+      assert.throws(
+        () => limitDump(big, { maxBytes: 1000 }),
+        (e) => {
+          assert.match(e.message, /HOLST_MAX_DUMP_BYTES=1000/);
+          assert.match(e.message, /holst_search_text/);
+          assert.match(e.message, /holst_get_board_summary/);
+          assert.match(e.message, /\d+ bytes/);
+          return true;
+        }
+      );
+    });
+
+    it('defaults maxBytes to 2MB and tolerates non-serializable input', () => {
+      const small = { a: 1 };
+      assert.equal(limitDump(small), small);
+      assert.equal(limitDump(undefined), undefined);
+      assert.equal(limitDump(null), null);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Token economy shaping (0.13.0): stripAuditStores / dropOrphanDocuments /
+// toPositionsOnly / filterObjectsByBbox — pure transformers over the merged
+// dump content
+// ---------------------------------------------------------------------------
+
+describe('stripAuditStores', () => {
+  const dump = () => ({
+    documents: {},
+    objects: {},
+    'task-card-statusesStore': { 't-1': { done: false } },
+    'delete-events-metaStore': { seq: 7 },
+  });
+
+  it('removes delete-events-metaStore by default, keeps task-card-statusesStore', () => {
+    const out = stripAuditStores(dump());
+    assert.equal(out['delete-events-metaStore'], undefined);
+    assert.deepEqual(out['task-card-statusesStore'], { 't-1': { done: false } });
+    assert.deepEqual(out.documents, {});
+    assert.deepEqual(out.objects, {});
+  });
+
+  it('includeDeleteEvents:true keeps both stores (same reference)', () => {
+    const d = dump();
+    const out = stripAuditStores(d, { includeDeleteEvents: true });
+    assert.equal(out, d);
+    assert.deepEqual(out['delete-events-metaStore'], { seq: 7 });
+  });
+
+  it('is a no-op (same reference) when the store is absent', () => {
+    const d = { documents: {}, objects: {}, 'task-card-statusesStore': {} };
+    assert.equal(stripAuditStores(d), d);
+  });
+});
+
+describe('dropOrphanDocuments', () => {
+  it('keeps referenced documents, drops orphans, tolerates objects without documentId', () => {
+    const d = {
+      objects: {
+        a: { type: 'sticker', documentId: 'doc-a' },
+        b: { type: 'shape', documentId: 'doc-b' },
+        c: { type: 'frame' },
+      },
+      documents: { 'doc-a': 'A', 'doc-b': 'B', 'doc-orphan': 'orphan' },
+    };
+    const out = dropOrphanDocuments(d);
+    assert.deepEqual(out.documents, { 'doc-a': 'A', 'doc-b': 'B' });
+    assert.deepEqual(out.objects, d.objects, 'objects untouched');
+  });
+
+  it('objects without documentId do not break the reference walk', () => {
+    const d = { objects: { x: { type: 'sticker' } }, documents: { 'doc-x': 't' } };
+    assert.deepEqual(dropOrphanDocuments(d).documents, {});
+  });
+
+  it('returns the same dump when nothing to drop / no documents section', () => {
+    const noOrphans = { objects: { a: { documentId: 'd1' } }, documents: { d1: 't' } };
+    assert.equal(dropOrphanDocuments(noOrphans), noOrphans);
+    const noDocs = { objects: {}, documents: {} };
+    assert.equal(dropOrphanDocuments(noDocs), noDocs);
+    const noDocsKey = { objects: {} };
+    assert.equal(dropOrphanDocuments(noDocsKey), noDocsKey);
+  });
+});
+
+describe('toPositionsOnly', () => {
+  it('maps objects to { id, type, position, width, height, parentId, zIndex }; documents emptied', () => {
+    const d = {
+      objects: {
+        s: {
+          type: 'sticker',
+          position: { x: 10, y: 20 },
+          width: 192,
+          height: 192,
+          parentId: 'f',
+          zIndex: 3,
+          documentId: 'doc-s',
+          textScale: 0.7,
+        },
+        t: { type: 'simple-text', position: { x: 0, y: 0 }, documentId: 'doc-t' },
+      },
+      documents: { 'doc-s': 'S', 'doc-t': 'T' },
+      'task-card-statusesStore': { k: 1 },
+    };
+    const out = toPositionsOnly(d);
+    assert.deepEqual(out.objects.s, {
+      id: 's',
+      type: 'sticker',
+      position: { x: 10, y: 20 },
+      width: 192,
+      height: 192,
+      parentId: 'f',
+      zIndex: 3,
+    });
+    assert.deepEqual(out.objects.t, { id: 't', type: 'simple-text', position: { x: 0, y: 0 } });
+    assert.deepEqual(out.documents, {});
+    assert.deepEqual(out['task-card-statusesStore'], { k: 1 }, 'passthrough stores survive');
+  });
+
+  it('arrow: bounding box from start/end endpoints replaces the {0,0} position trap', () => {
+    const d = {
+      objects: {
+        a: {
+          type: 'arrow',
+          position: { x: 0, y: 0 },
+          start: { point: { x: 300, y: 100 } },
+          end: { point: { x: 100, y: 400 } },
+          zIndex: 5,
+        },
+      },
+      documents: {},
+    };
+    const out = toPositionsOnly(d);
+    assert.deepEqual(out.objects.a, {
+      id: 'a',
+      type: 'arrow',
+      position: { x: 100, y: 100 },
+      width: 200,
+      height: 300,
+      zIndex: 5,
+    });
+  });
+
+  it('arrow without usable endpoints falls back to its own position/width/height', () => {
+    const d = { objects: { a: { type: 'arrow', position: { x: 5, y: 6 } } }, documents: {} };
+    const out = toPositionsOnly(d);
+    assert.deepEqual(out.objects.a, { id: 'a', type: 'arrow', position: { x: 5, y: 6 } });
+  });
+});
+
+describe('filterObjectsByBbox', () => {
+  const dump = () => ({
+    objects: {
+      in: { type: 'sticker', position: { x: 100, y: 100 }, width: 192, height: 192, documentId: 'doc-in' },
+      out: { type: 'sticker', position: { x: 5000, y: 5000 }, width: 192, height: 192, documentId: 'doc-out' },
+      arrowIn: {
+        type: 'arrow',
+        position: { x: 0, y: 0 },
+        start: { point: { x: -500, y: -500 } },
+        end: { point: { x: 150, y: 120 } },
+      },
+      arrowOut: {
+        type: 'arrow',
+        position: { x: 0, y: 0 },
+        start: { point: { x: -500, y: -500 } },
+        end: { point: { x: -400, y: -300 } },
+      },
+      frame: { type: 'frame', position: { x: 50, y: 50 }, width: 400, height: 300, zIndex: -1 },
+    },
+    documents: { 'doc-in': 'in', 'doc-out': 'out' },
+  });
+  const BBOX = { x1: 0, y1: 0, x2: 400, y2: 400 };
+
+  it('keeps intersecting rects, drops misses', () => {
+    const out = filterObjectsByBbox(dump(), BBOX);
+    assert.deepEqual(Object.keys(out.objects).sort(), ['arrowIn', 'frame', 'in']);
+  });
+
+  it('arrow matches when either endpoint is inside (rect-only logic would misjudge the {0,0} trap)', () => {
+    const out = filterObjectsByBbox(dump(), BBOX);
+    assert.ok(out.objects.arrowIn);
+    assert.equal(out.objects.arrowOut, undefined);
+  });
+
+  it('frame children are NOT auto-included (caller must widen the bbox)', () => {
+    const d = {
+      objects: {
+        frame: { type: 'frame', position: { x: 0, y: 0 }, width: 1000, height: 1000 },
+        child: { type: 'sticker', position: { x: 900, y: 900 }, width: 50, height: 50, parentId: 'frame' },
+      },
+      documents: {},
+    };
+    const out = filterObjectsByBbox(d, { x1: 0, y1: 0, x2: 100, y2: 100 });
+    assert.deepEqual(Object.keys(out.objects), ['frame']);
+  });
+
+  it('re-drops orphan documents after filtering', () => {
+    const out = filterObjectsByBbox(dump(), BBOX);
+    assert.deepEqual(out.documents, { 'doc-in': 'in' });
+  });
+});
+
+describe('bbox validation', () => {
+  it('accepts a valid bbox and returns it', () => {
+    assert.deepEqual(validateBbox({ x1: 0, y1: -5, x2: 10, y2: 5 }), { x1: 0, y1: -5, x2: 10, y2: 5 });
+  });
+
+  it('throws on non-object / non-finite / inverted edges', () => {
+    assert.throws(() => validateBbox(null), /must be an object/);
+    assert.throws(() => validateBbox([1, 2, 3, 4]), /must be an object/);
+    assert.throws(() => validateBbox({ x1: NaN, y1: 0, x2: 1, y2: 1 }), /bbox\.x1/);
+    assert.throws(() => validateBbox({ x1: 0, y1: 0, x2: 'x', y2: 1 }), /bbox\.x2/);
+    assert.throws(() => validateBbox({ x1: 5, y1: 0, x2: 5, y2: 1 }), /x2 must be > bbox\.x1/);
+    assert.throws(() => validateBbox({ x1: 0, y1: 5, x2: 1, y2: 1 }), /y2 must be > bbox\.y1/);
+  });
+});
+
+describe('getBoardContent opts (fake session)', () => {
+  function installTokenEconSession(dump) {
+    const session = {
+      evaluate: async (expr) => {
+        if (expr.includes('social-auth-store')) {
+          return { __status: 200, __body: { id: 'me', name: 'Tester' } };
+        }
+        if (expr.includes('collectRawObjects')) return dump;
+        return {};
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async () => session;
+    return {
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  const rawDump = () => ({
+    base: {
+      documents: { 'doc-1': 'hello', 'doc-orphan': 'orphan' },
+      objects: {
+        o1: {
+          type: 'sticker',
+          position: { x: 10, y: 20 },
+          width: 192,
+          height: 192,
+          documentId: 'doc-1',
+          zIndex: 2,
+        },
+      },
+      'task-card-statusesStore': { k: 1 },
+      'delete-events-metaStore': { seq: 7 },
+    },
+    schema: 'objectsMap',
+    objects: {
+      o1: {
+        type: 'sticker',
+        position: { x: 10, y: 20 },
+        width: 192,
+        height: 192,
+        documentId: 'doc-1',
+        zIndex: 2,
+      },
+    },
+  });
+
+  it('validates opts before touching the session', async () => {
+    await assert.rejects(() => getBoardContent('b', { positionsOnly: 'yes' }), /positionsOnly must be a boolean/);
+    await assert.rejects(
+      () => getBoardContent('b', { includeDeleteEvents: 1 }),
+      /includeDeleteEvents must be a boolean/
+    );
+    await assert.rejects(
+      () => getBoardContent('b', { bbox: { x1: 1, y1: 0, x2: 0, y2: 1 } }),
+      /x2 must be > bbox\.x1/
+    );
+    await assert.rejects(() => getBoardContent('b', 'nope'), /opts must be an object/);
+  });
+
+  it('default call strips the audit store and orphan documents; includeDeleteEvents keeps both', async () => {
+    const fake = installTokenEconSession(rawDump());
+    try {
+      const def = await getBoardContent('token-econ-board');
+      assert.equal(def.content['delete-events-metaStore'], undefined);
+      assert.deepEqual(def.content.documents, { 'doc-1': 'hello' });
+      assert.deepEqual(def.content['task-card-statusesStore'], { k: 1 });
+
+      const full = await getBoardContent('token-econ-board', { includeDeleteEvents: true });
+      assert.deepEqual(full.content['delete-events-metaStore'], { seq: 7 });
+      assert.deepEqual(full.content.documents, { 'doc-1': 'hello', 'doc-orphan': 'orphan' });
+      assert.ok(
+        JSON.stringify(def).length < JSON.stringify(full).length,
+        'default dump must serialize smaller than the full raw dump'
+      );
+    } finally {
+      fake.restore();
+    }
+  });
+
+  it('positionsOnly shapes objects and empties documents; bbox filters and re-trims', async () => {
+    const fake = installTokenEconSession(rawDump());
+    try {
+      const shaped = await getBoardContent('token-econ-board', { positionsOnly: true });
+      assert.deepEqual(shaped.content.objects.o1, {
+        id: 'o1',
+        type: 'sticker',
+        position: { x: 10, y: 20 },
+        width: 192,
+        height: 192,
+        zIndex: 2,
+      });
+      assert.deepEqual(shaped.content.documents, {});
+
+      const miss = await getBoardContent('token-econ-board', {
+        bbox: { x1: 1000, y1: 1000, x2: 2000, y2: 2000 },
+      });
+      assert.deepEqual(miss.content.objects, {});
+      assert.deepEqual(miss.content.documents, {}, 'docs of filtered-out objects are re-dropped');
+
+      const hit = await getBoardContent('token-econ-board', {
+        bbox: { x1: 0, y1: 0, x2: 100, y2: 100 },
+      });
+      assert.deepEqual(Object.keys(hit.content.objects), ['o1']);
+      assert.deepEqual(hit.content.documents, { 'doc-1': 'hello' });
+    } finally {
+      fake.restore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3: holst_reference / holst://docs/usage / holst_doctor / createServer
+// ---------------------------------------------------------------------------
+
+describe('buildReference', () => {
+  it('returns markdown with palette, limits, env and font tokens', () => {
+    const md = buildReference();
+    assert.equal(typeof md, 'string');
+    assert.ok(md.length > 1000);
+    assert.ok(md.includes('## Цвета'), 'palette section header');
+    assert.ok(md.includes('zIndex'));
+    assert.ok(md.includes('HOLST_POOL_SIZE'));
+    assert.ok(md.includes('Inter'));
+    assert.ok(md.includes('white6'));
+    assert.ok(md.includes('200'), 'delete_objects per-call limit');
+  });
+});
+
+describe('buildUsageDoc', () => {
+  it('covers screenshots (fresh), the delete cascade caveat and sync guidance', () => {
+    const md = buildUsageDoc();
+    assert.ok(md.includes('holst_screenshot'));
+    assert.ok(md.includes('fresh'));
+    assert.ok(md.includes('каскад'), 'delete cascade caveat wording');
+    assert.ok(md.includes('holst_flush_board'));
+    assert.ok(md.includes('HOLST_POOL_SIZE'));
+  });
+});
+
+describe('doctor (fake session)', () => {
+  const ORIGINAL_DIR = process.env.HOLST_BROWSER_USER_DATA_DIR;
+  // A real (existing) profile dir keeps the profile check deterministic — the
+  // default tmpdir path may or may not exist on a given machine.
+  const profileDir = mkdtempSync(join(tmpdir(), 'holst-doctor-profile-'));
+  const GOOD_BOARD = '88888888-8888-4888-8888-888888888888';
+  const BOARD2 = '77777777-7777-4777-8777-777777777777';
+  const BAD_BOARD = '99999999-9999-4999-8999-999999999999';
+
+  afterEach(() => {
+    if (ORIGINAL_DIR === undefined) delete process.env.HOLST_BROWSER_USER_DATA_DIR;
+    else process.env.HOLST_BROWSER_USER_DATA_DIR = ORIGINAL_DIR;
+  });
+
+  const useProfileDir = () => {
+    process.env.HOLST_BROWSER_USER_DATA_DIR = profileDir;
+  };
+
+  // Fake BrowserManager session: the doctor probes are disambiguated by their
+  // in-page markers (__doctorAuth / __doctorNative) and by expr content
+  // (/gapi/current_user for the gapi check, collectRawObjects for the board
+  // content dump).
+  function installDoctorSession({ token = true, native = true, ds = true, gapi = 'ok', boardBase = {} } = {}) {
+    const session = {
+      evaluate: async (expr) => {
+        if (expr.includes('__doctorAuth')) return { __doctorAuth: { token } };
+        if (expr.includes('__doctorNative')) return { __doctorNative: native, __doctorDs: ds };
+        if (expr.includes('/gapi/current_user')) {
+          return gapi === 'ok'
+            ? { __status: 200, __body: { name: 'Test User', email: 'test@example.com' } }
+            : { __error: 'boom' };
+        }
+        if (expr.includes('collectRawObjects')) {
+          return { base: { objects: { ...boardBase } }, objects: {} };
+        }
+        return {};
+      },
+      release: async () => {},
+    };
+    const real = browserManager.getSession;
+    browserManager.getSession = async (opts = {}) => {
+      if (opts.waitForBoard && opts.boardId === BAD_BOARD) {
+        throw new Error('Holst board did not expose window.ds.yPersistence.yDoc.share before timeout.');
+      }
+      return session;
+    };
+    return {
+      restore: () => {
+        browserManager.getSession = real;
+      },
+    };
+  }
+
+  it('healthy fake session: all global checks pass, verdict healthy (no boardId)', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession();
+    try {
+      const res = await doctor();
+      assert.deepEqual(res.checks.map((c) => c.name), [
+        'config',
+        'profile',
+        'browser',
+        'auth',
+        'native',
+        'gapi',
+      ]);
+      for (const c of res.checks) {
+        assert.equal(c.pass, true, `${c.name}: ${c.detail}`);
+      }
+      assert.equal(res.ok, true);
+      assert.equal(res.verdict, 'healthy');
+      assert.equal(res.recommendation, null);
+    } finally {
+      restore();
+    }
+  });
+
+  it('no token: auth fails with the login recommendation', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ token: false });
+    try {
+      const res = await doctor();
+      const auth = res.checks.find((c) => c.name === 'auth');
+      assert.equal(auth.pass, false);
+      assert.equal(auth.detail, 'no token (login required)');
+      assert.equal(res.ok, false);
+      assert.equal(res.verdict, 'degraded');
+      assert.equal(
+        res.recommendation,
+        'login required: run with visible window or use bin/open-holst-browser.sh'
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('home page without window.ds: native check is an honest skip (pass, healthy)', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ ds: false });
+    try {
+      const res = await doctor();
+      const native = res.checks.find((c) => c.name === 'native');
+      assert.equal(native.pass, true);
+      assert.match(native.detail, /skipped/);
+      assert.equal(res.verdict, 'healthy');
+    } finally {
+      restore();
+    }
+  });
+
+  it('objectsService unavailable on an editor context: native fails with the legacy-path recommendation', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ native: false });
+    try {
+      const res = await doctor();
+      const native = res.checks.find((c) => c.name === 'native');
+      assert.equal(native.pass, false);
+      assert.equal(res.verdict, 'degraded');
+      assert.equal(res.recommendation, 'app bundle changed — legacy write path in effect');
+    } finally {
+      restore();
+    }
+  });
+
+  it('boardId: native write path is probed on the board session and can fail', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ native: false, boardBase: { a: {} } });
+    try {
+      const res = await doctor(BOARD2);
+      const native = res.checks.find((c) => c.name === 'native');
+      assert.equal(native.pass, false);
+      assert.equal(
+        res.recommendation,
+        'app bundle changed — legacy write path in effect'
+      );
+    } finally {
+      restore();
+    }
+  });
+
+  it('gapi failure: gapi check fails with the network recommendation', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ gapi: 'error' });
+    try {
+      const res = await doctor();
+      const gapi = res.checks.find((c) => c.name === 'gapi');
+      assert.equal(gapi.pass, false);
+      assert.equal(res.verdict, 'degraded');
+      assert.equal(res.recommendation, 'check network/HOLST_BASE_URL');
+    } finally {
+      restore();
+    }
+  });
+
+  it('boardId adds the board check and counts objects', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession({ boardBase: { a: {}, b: {} } });
+    try {
+      const res = await doctor(GOOD_BOARD);
+      const board = res.checks.find((c) => c.name === 'board');
+      assert.ok(board, 'board check present');
+      assert.equal(board.pass, true);
+      assert.match(board.detail, /2 objects/);
+      assert.equal(res.checks.length, 7);
+      assert.equal(res.verdict, 'healthy');
+    } finally {
+      restore();
+    }
+  });
+
+  it('board not ready: board check fails with the board recommendation', async () => {
+    useProfileDir();
+    const { restore } = installDoctorSession();
+    try {
+      const res = await doctor(BAD_BOARD);
+      const board = res.checks.find((c) => c.name === 'board');
+      assert.equal(board.pass, false);
+      assert.equal(res.verdict, 'degraded');
+      assert.equal(
+        res.recommendation,
+        'board may not exist or is not shared with this account'
+      );
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe('classifyTool: Phase 3 diagnostics are read tools', () => {
+  it('holst_doctor and holst_reference classify as read', () => {
+    assert.equal(classifyTool('holst_doctor'), 'read');
+    assert.equal(classifyTool('holst_reference'), 'read');
+  });
+});
+
+describe('createServer', () => {
+  it('constructs without attaching a transport; resource handlers registered and readable', async () => {
+    const server = createServer();
+    assert.ok(server, 'createServer returns a server instance');
+    const handlers = server._requestHandlers;
+    assert.equal(typeof handlers.get('resources/list'), 'function');
+    assert.equal(typeof handlers.get('resources/read'), 'function');
+
+    const listed = await handlers.get('resources/list')({ method: 'resources/list', params: {} });
+    assert.equal(listed.resources.length, 1);
+    assert.equal(listed.resources[0].uri, 'holst://docs/usage');
+    assert.equal(listed.resources[0].name, 'Holst usage manual');
+    assert.equal(listed.resources[0].mimeType, 'text/markdown');
+
+    const read = await handlers.get('resources/read')({
+      method: 'resources/read',
+      params: { uri: 'holst://docs/usage' },
+    });
+    assert.equal(read.contents.length, 1);
+    assert.equal(read.contents[0].uri, 'holst://docs/usage');
+    assert.equal(read.contents[0].mimeType, 'text/markdown');
+    assert.ok(read.contents[0].text.includes('holst_screenshot'));
+    await server.close().catch(() => {});
+  });
+
+  it('unknown resource read throws', async () => {
+    const server = createServer();
+    await assert.rejects(
+      () =>
+        server._requestHandlers.get('resources/read')({
+          method: 'resources/read',
+          params: { uri: 'holst://nope' },
+        }),
+      /Unknown resource/
+    );
+    await server.close().catch(() => {});
+  });
+
+  it('lists the Phase 3 tools', async () => {
+    const server = createServer();
+    const listed = await server._requestHandlers.get('tools/list')({ method: 'tools/list', params: {} });
+    const names = listed.tools.map((t) => t.name);
+    assert.ok(names.includes('holst_doctor'));
+    assert.ok(names.includes('holst_reference'));
+    await server.close().catch(() => {});
   });
 });

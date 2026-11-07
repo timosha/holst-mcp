@@ -2,6 +2,8 @@
 
 [Русская версия](README.ru.md) | **English**
 
+> Fork of [Niversdack/holst-mcp](https://github.com/Niversdack/holst-mcp).
+
 An MCP server for working with Holst.so boards via Claude Code or any other MCP client.
 
 Holst has no public API, so the integration works through the user's live browser session: the MCP server launches a persistent Chromium instance via Playwright, opens the Holst web app, reads the Bearer token from `localStorage`, and performs operations in the context of the page.
@@ -15,20 +17,26 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 |---|---|
 | `holst_whoami` | Verifies connection and authorization. Returns the logged-in user. |
 | `holst_list_boards` | Lists all boards and folders across all workspaces. |
-| `holst_get_board_content` | Full raw Yjs dump of a board: all objects + all documents. |
+| `holst_get_board_content` | Full Yjs dump of a board: all objects + all documents (default strips the delete-audit store and orphan documents). Token-economy modes: `positionsOnly` (~ −41% bytes) and a `bbox` region filter (see below). |
 | `holst_get_board_summary` | Structured markdown: stickers grouped by the nearest shape heading. |
 | `holst_search_text` | Full-text search across all objects on a board. |
+| `holst_measure_text` | Real text measurement via the app's canvas renderer: width/height/line height for multi-line text before creating objects (see below). |
+| `holst_screenshot` | Board canvas screenshot as MCP image content: the whole board or a `bbox` region (see below). |
+| `holst_doctor` | Diagnostics: config (env + policy), Chromium profile (SingletonLock), browser context / page pool, authorization, native write path, `/gapi` reachability; with `boardId` — board readiness (yDoc share + object count) too. Returns a `verdict` and a fix `recommendation`. |
+| `holst_reference` | Reference in markdown: color palette, object types, limits, timings, env vars, fonts, workflow tips. No session required. |
 
 > **Note:** Creating boards via MCP is not supported. Create a board manually in the Holst UI, then use `holst_list_boards` to get its ID.
+
+> **Resources:** the server exposes the MCP resource `holst://docs/usage` — "Holst usage manual" (`text/markdown`): a narrative guide to the connection model (persistent Chromium + Bearer token), read/write tools, sync semantics, layers, screenshots, deletion and the policy env vars. Lookup tables (palette, limits, timings, fonts) are served by the `holst_reference` tool.
 
 ### Creating objects
 | Tool | Type | Description |
 |---|---|---|
 | `holst_add_objects` | any | **Bulk creation** of N objects in a single round-trip. ~10-20x faster than N separate calls. Recommended for bulk operations. |
-| `holst_add_sticker` | sticker | Yellow sticker, 192x192 |
-| `holst_add_shape` | shape | A shape with text: square, ellipse, roundedRectangle, basic-star, etc. |
-| `holst_add_simple_text` | simple-text | A plain text label without a background |
-| `holst_add_arrow` | arrow | An arrow between points or objects. Auto-attaches to a frame only when both endpoints land in the same frame |
+| `holst_add_sticker` | sticker | Yellow sticker, 192x192. Supports styled `runs` (see below) |
+| `holst_add_shape` | shape | A shape with text: square, ellipse, roundedRectangle, basic-star, etc. Supports styled `runs` and `borderRadius` (see below) |
+| `holst_add_simple_text` | simple-text | A plain text label without a background. Supports styled `runs` (see below) |
+| `holst_add_arrow` | arrow | An arrow between points or objects. Auto-attaches to a frame only when both endpoints land in the same frame. Optional label: `text` / `textPosition` / `textColor` / `fontSize` / `textRotated` / `labelSide` (see below) |
 | `holst_add_frame` | frame | A large labeled container, placed under the content. Objects with `parentId` set to the frame's id belong to it and move together with it |
 | `holst_add_stamp` | stamp | An emoji / stamp, 60x60 |
 
@@ -47,15 +55,60 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 > land in the same frame; frames themselves are never auto-parented). In `add_objects`
 > frames created earlier in the same batch already count as candidates.
 
+> **Arrow labels:** `add_arrow` accepts an optional label — `text` (`\n` = newline,
+> ≤500 chars), `textPosition` 0..1 along the arrow (default 0.5), `textColor` (palette
+> name, e.g. `gray10`), `fontSize`, `textRotated`, `labelSide` (`on` — on the line,
+> the default; `left` / `right` — beside the line, relative to the arrow's start→end
+> direction; requires `text`; if it renders mirrored for your arrow direction, use the
+> opposite value). Elbow arrows additionally take
+> `elbowMidwayControls`: an array of ≤100 `{ x, y }` points where exactly one coordinate
+> is non-null, subject to the elbow corridor constraints. Labels are not available in
+> `add_objects` bulk payloads — passing them there fails with a loud error.
+
+> **Styled runs:** `add_sticker`, `add_shape`, `add_simple_text` and `update_text` accept
+> an optional `runs` array — `[{ "text": "...", "color": "#RRGGBB", "bold": true,
+> "italic": true, "underline": true, "strikethrough": true }]` (all attributes except
+> `text` are optional) — styled fragments written directly into the Slate document, so
+> colors survive (unlike the HTML path). `runs` is mutually exclusive with `text`.
+> `add_shape` also accepts `borderRadius` (0..min(width, height)/2, clamped; the maximum
+> value gives a capsule).
+
 ### Editing
 | Tool | Description |
 |---|---|
-| `holst_update_text` | Overwrite text in a sticker / shape / simple-text |
+| `holst_update_text` | Overwrite text in a sticker / shape / simple-text. Supports styled `runs` (see above) |
 | `holst_move_object` | Move an object. Moving a frame also moves the objects inside it (same delta). Non-frame moves re-parent: entering a frame attaches the object to the smallest containing frame, leaving the parent frame detaches it (`reparented: { from, to }` in the response when the binding changes) |
 | `holst_resize_object` | Resize a shape/sticker |
 | `holst_set_color` | Set fillColor / strokeColor |
+| `holst_set_z_order` | Layer control: `front`/`back` among siblings or an absolute `zIndex` (see below) |
 | `holst_delete_object` | Delete an object |
+| `holst_delete_objects` | Bulk delete: up to 200 ids per call, per-id report (see below) |
 | `holst_flush_board` | Wait for pending writes to sync with the server (see below) |
+
+> **`holst_set_z_order`:** pass exactly one of `placement` (`front` | `back`) or an
+> absolute `zIndex` (−10 000 000..10 000 000). `front`/`back` are relative to the
+> siblings of the same parent — children of a frame compare only within their frame.
+> Returns `previousZIndex` / `zIndex`.
+
+> **Coordinate bounds:** all geometric inputs of the write tools — object `x`/`y`
+> (`add_sticker`, `add_shape`, `add_simple_text`, `add_frame`, `add_stamp`,
+> `add_objects`, `move_object`), arrow free-point endpoints and `elbowMidwayControls`
+> corridor values (`add_arrow`, arrows inside `add_objects`) — must be finite within
+> −10 000 000..10 000 000 (inclusive); a provided `relativePoint` must be within 0..1.
+> Validation is Node-side and fail-fast: a rejected call never opens a board session.
+> `resize_object` width/height stay unbounded.
+
+> **`holst_delete_objects`:** up to 200 ids per call, processed in chunks of 10 per
+> round-trip. The response carries a per-id report: `deleted` | `alreadyGone` | `failed`.
+> **Arrows are not cascade-deleted:** when an endpoint object dies via this tool, its
+> arrows stay on the board — pass their ids in the same call.
+
+> **Native writes & the page pool:** `add_sticker`, `add_shape`, `add_simple_text`,
+> `add_frame`, `add_stamp` create objects through the app's own `objectsService`, and
+> `resize_object` / `set_color` / `set_z_order` patches go native-first with a direct-Y
+> fallback — written fields reach the app model (`ds.getState`), so the canvas model
+> updates and repaints. Board pages are pooled per board (`HOLST_POOL_SIZE`,
+> `HOLST_POOL_TTL_MS`), so switching back to a recently used board is near-instant.
 
 Write tools send mutations immediately but **do not wait for sync confirmation**. Some of them
 call `flushNow()` (flush throttled updates + force WS sync, without polling) before returning:
@@ -114,6 +167,15 @@ Register with an MCP client:
 | `HOLST_BROWSER_USER_DATA_DIR` | `/tmp/holst-mcp-browser-profile` | Persistent Chromium profile where cookies/localStorage/SSO are stored. |
 | `HOLST_BROWSER_TIMEOUT_MS` | `180000` | Timeout for waiting on login and board loading. |
 | `HOLST_BROWSER_EXECUTABLE_PATH` | not set | Optional path to Chrome/Chromium/Yandex Browser. |
+| `HOLST_POOL_SIZE` | `2` | Board pages pooled per board in one browser context (LRU, idle TTL). |
+| `HOLST_POOL_TTL_MS` | `120000` | Idle TTL for a pooled board page before eviction. |
+| `HOLST_GAPI_CACHE_TTL_MS` | `60000` | TTL of the Node-side cache for `/gapi/*` GET reads (`whoami`, `list_boards`). |
+| `HOLST_READ_ONLY` | not set | `1`/`true` disables all write tools — the server becomes read-only. |
+| `HOLST_RW_BOARD_IDS` | not set | Comma-separated UUID allowlist of writable boards; when set, writes to any other board are denied. |
+| `HOLST_RO_BOARD_IDS` | not set | Comma-separated UUID list of read-only boards; when set without RW, it defines the entire write scope. |
+| `HOLST_MAX_DUMP_BYTES` | `2000000` | Max size in bytes of the `holst_get_board_content` JSON response before it is refused. |
+
+Policy semantics: fail-closed, RO wins. `HOLST_READ_ONLY` disables writes globally; a board in `HOLST_RO_BOARD_IDS` is denied even if it is also listed in `HOLST_RW_BOARD_IDS`; if only the RO list is set, writes outside it are denied as well. Denials and malformed env values surface as loud tool errors — never silent fallbacks.
 
 It's best to keep the browser profile outside the repository, accessible only to the current user.
 
@@ -232,6 +294,83 @@ Returns:
 }
 ```
 
+By default the dump is trimmed: the `delete-events-metaStore` audit store is
+removed and orphan documents (no object references them) are dropped. Pass
+`includeDeleteEvents: true` for the full raw dump.
+
+Token-economy modes (all combinable):
+
+- `positionsOnly: true` — objects shaped to `{ id, type, position, width,
+  height, parentId, zIndex }`, `documents` emptied (~ −41% bytes on a real
+  board). Arrows carry the bounding box of their endpoints (their stored
+  `position` is the `{0,0}` trap), so every object stays locatable by rect
+  math.
+- `bbox {x1, y1, x2, y2}` — keep only objects intersecting the region;
+  arrows match when either endpoint is inside; frame children are not
+  auto-included — widen the bbox. Orphan documents are re-dropped after the
+  filter.
+- `includeDeleteEvents: true` — disable the default strips (full raw dump).
+
+```json
+{ "boardId": "...", "positionsOnly": true, "bbox": { "x1": 0, "y1": 0, "x2": 1200, "y2": 800 } }
+```
+
+### `holst_measure_text`
+```json
+{
+  "boardId": "...",
+  "text": "first line\nsecond line",
+  "fontSize": 24,
+  "fontFamily": "Inter",
+  "bold": false,
+  "italic": false,
+  "letterSpacing": 0
+}
+```
+
+Measures text with the app's real canvas renderer BEFORE creating objects — use it to
+size stickers / shapes / simple-texts instead of guessing. Only `boardId`, `text` and
+`fontSize` are required. `fontFamily` is matched case- and separator-insensitively
+(e.g. `Inter`); an unknown font fails with an error listing the available ones.
+`letterSpacing` is in px.
+
+Returns:
+
+```json
+{
+  "widthPx": 240,
+  "heightPx": 68,
+  "lineHeightPx": 34,
+  "lineWidths": [180, 240]
+}
+```
+
+Works on read-only boards. Fonts set on the live app: `VideoJS`, `Inter`, `NotoSerif`,
+`OpenSans`, `Roboto`, `SourceCodePro`, `NotoEmoji`, `EmojiMart` — `Inter` is the safe
+default.
+
+### `holst_screenshot`
+```json
+{
+  "boardId": "...",
+  "bbox": { "x1": 0, "y1": 0, "x2": 1200, "y2": 800 },
+  "format": "jpeg",
+  "quality": 85,
+  "fresh": true
+}
+```
+
+Captures the board canvas and returns it as MCP image content. `bbox` `{x1, y1, x2, y2}`
+is optional — without it the whole board is captured; the region is fitted into the frame
+(the camera auto-restores after capture, `restored` flag in the response meta).
+`format` — `jpeg` | `png` (default `jpeg`), `quality` 1..100 (default 85). Works on
+empty boards.
+
+Pass `fresh: true` to force a server-truth reload before capture — needed after
+`move_object` / `resize_object` / `set_z_order`, because the canvas does not repaint
+direct writes. For clients without image support, `withBase64: true` returns a text-only
+base64 response instead.
+
 ### `holst_add_sticker`
 ```json
 {
@@ -266,7 +405,7 @@ places the texts, one `flushNow` sends the mutations.
       "extraFields": { "labelText": "Sprint Board", "fillColor": { "color": "white3" } } },
     { "type": "shape", "x": 10000, "y": 9100, "width": 360, "height": 56,
       "text": "📋 BACKLOG",
-      "extraFields": { "shapeType": "round-rect", "fillColor": { "color": "gray6" },
+      "extraFields": { "shapeType": "roundedRectangle", "fillColor": { "color": "gray6" },
                        "strokeColor": { "color": "gray12" }, "strokeWidth": 2, "fixedSize": true } },
     { "type": "sticker", "x": 10500, "y": 9200, "text": "task 1" }
   ]
@@ -288,6 +427,26 @@ Each `items` element:
 - `extraFields` (optional) — type-specific fields: `shapeType`, `fillColor`, `strokeColor`,
   `strokeWidth`, `fixedSize` for shape; `labelText`, `fillColor` for frame; `arrowType`,
   `start`, `end` for arrow, etc.
+  - `shapeType` uses the Holst client's `HolstShapeKind` enum: `square`, `roundedRectangle`,
+    `ellipse`, `triangle`, `diamond`, `basic-speech-bubble`, `basic-star`, `basic-cross`,
+    `basic-cloud`, `basic-hexagon`, `flowchart-*`, `bpmn-*`, … Legacy names
+    (`round-rect`, `circle`, `rhombus`, `rect`) are auto-mapped. Unknown kinds are
+    written anyway but draw as a square fallback — a `warnings` entry names them.
+  - `fixedSize` is REQUIRED by the Holst client's load-time schema validation — shapes
+    without it are silently dropped from the render model on board reload. `add_objects`
+    defaults it to `true` and always assigns a `documentId` (for shapes AND simple-texts,
+    even textless ones), so objects written by this tool survive reloads.
+  - colors are normalized to the app format `{ color, opacity }` (`opacity: 1` added
+    when missing; the string form `"blue6"` is accepted; `{ color: null, opacity: 1 }`
+    means transparent, as the app writes it).
+  - an explicit `borderRadius` only takes effect on `square` (capsule, max
+    `min(w,h)/2`) — the client IGNORES radii on `roundedRectangle`, so an item with
+    `shapeType: "roundedRectangle"` + `borderRadius` is normalized to `square`
+    (a `warnings` entry notes it), mirroring the client's own creation contract.
+- Complex Holst types (`table`, `table-cell`, `image`, `link`, `drawing`, `group`) are
+  REJECTED with an actionable error — the live client stores table cells inside the
+  table object, which differs from its own import path, so writing tables blind is
+  unsafe. Create tables via the Holst UI.
 
 Returns:
 
