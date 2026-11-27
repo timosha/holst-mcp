@@ -4,6 +4,42 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-11-27
+
+### Fixed
+- **`add_objects` silently lost text of batch items (2026-11-27 incident: 35 of
+  59 objects on a roadmap board rendered empty, server-side `search_text`
+  found nothing, response said `ok:true` for every item).** RCA (live probes,
+  board `12345678`): `setDocumentText` polled up to 5s per document for an
+  entry that `backendService.add()` was supposed to create asynchronously —
+  on current app builds that creation NEVER fires for page-invented
+  documentIds (every poll burned the full 5s; a 35-item batch paid ~3 minutes
+  in dead waits), and the write only worked because `createFromString()`
+  happens to INSERT the entry itself. On boards/sessions where the entries DO
+  materialize, the poll can succeed while the entry is still
+  mid-initialization and `createFromString()` appends into a document the
+  initializer then resets — the silent-loss class. The write path is now
+  deterministic: delete any existing entry first (Yjs map delete on a missing
+  key is a no-op), then write + read the content back in ONE eval; batch
+  durability passes re-check every text document right after the writes and
+  twice more after the batch flush (settle windows, because the app's async
+  document pipeline can drain seconds later and re-initialize an entry —
+  observed once live: a verified shape text vanished ~seconds after the
+  call). Anything that still refuses to stick is reported per-item in
+  `warnings[]` — text loss is no longer silent. Side effect: text batches
+  got ~20x faster (the dead 5s-per-document poll is gone).
+
+### Added
+- **Arrow labels in `add_objects`.** Arrow items now accept `text`
+  (extraFields or top-level) plus `textPosition` / `textColor` / `fontSize` /
+  `textRotated` / `labelSide`, normalized exactly like `add_arrow` and
+  written by a post-creation direct-Y patch (the creation payload silently
+  drops label fields — RCA v0.5.0; previously `extraFields.text` silently
+  polluted the object with a dead `text` field and no label was ever
+  rendered). Labeled response items echo `label: { text, position }`.
+  Raw `texts` arrays pass through for advanced use; validation errors are
+  loud before any write reaches the board.
+
 ## [0.18.0] - 2026-11-07
 
 ### Fixed

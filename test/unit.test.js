@@ -956,6 +956,140 @@ describe('buildObjectFields', () => {
     });
   });
 
+  describe('arrow labels via extraFields (post-creation patch, v0.19.0)', () => {
+    const base = { type: 'arrow', x: 0, y: 0, extraFields: { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } } };
+
+    it('extraFields.text builds a label; text/texts stay out of the creation fields', () => {
+      const { fields, text, arrowLabel } = buildObjectFields({
+        ...base,
+        extraFields: { ...base.extraFields, text: 'Ответы заказчика' },
+      });
+      assert.equal(text, null, 'no document text for arrows');
+      assert.equal(fields.text, undefined, 'stray text field removed from creation payload');
+      assert.equal(fields.texts, undefined, 'texts not in creation payload');
+      assert.ok(arrowLabel, 'arrowLabel returned');
+      assert.equal(arrowLabel.texts.length, 1);
+      assert.equal(arrowLabel.texts[0].text, 'Ответы заказчика');
+      assert.equal(arrowLabel.texts[0].position, 0.5);
+      assert.deepEqual(arrowLabel.echo, { text: 'Ответы заказчика', position: 0.5 });
+      assert.equal(arrowLabel.textColor, undefined);
+    });
+
+    it('top-level text on an arrow becomes the label too', () => {
+      const { text, arrowLabel } = buildObjectFields({
+        type: 'arrow',
+        x: 0,
+        y: 0,
+        text: 'label from top level',
+        extraFields: { ...base.extraFields },
+      });
+      assert.equal(text, null);
+      assert.equal(arrowLabel.texts[0].text, 'label from top level');
+      assert.equal(arrowLabel.echo.text, 'label from top level');
+    });
+
+    it('extraFields.text wins over top-level text', () => {
+      const { arrowLabel } = buildObjectFields({
+        type: 'arrow',
+        x: 0,
+        y: 0,
+        text: 'ignored',
+        extraFields: { ...base.extraFields, text: 'wins' },
+      });
+      assert.equal(arrowLabel.echo.text, 'wins');
+    });
+
+    it('textPosition and labelSide are normalized like addArrow', () => {
+      const { arrowLabel } = buildObjectFields({
+        ...base,
+        extraFields: { ...base.extraFields, text: 'x', textPosition: 0.3, labelSide: 'left' },
+      });
+      assert.equal(arrowLabel.texts[0].position, 0.3);
+      assert.equal(arrowLabel.texts[0].anchor, 1);
+      assert.deepEqual(arrowLabel.echo, { text: 'x', position: 0.3, labelSide: 'left' });
+    });
+
+    it('textColor / fontSize / textRotated ride the patch, not the creation payload', () => {
+      const { fields, arrowLabel } = buildObjectFields({
+        ...base,
+        extraFields: {
+          ...base.extraFields,
+          text: 'x',
+          textColor: 'red6',
+          fontSize: 14,
+          textRotated: true,
+        },
+      });
+      assert.deepEqual(arrowLabel.textColor, { color: 'red6', opacity: 1 });
+      assert.equal(arrowLabel.fontSize, 14);
+      assert.equal(arrowLabel.textRotated, true);
+      assert.equal(fields.textColor, undefined);
+      assert.equal(fields.fontSize, undefined);
+      assert.equal(fields.textRotated, undefined);
+    });
+
+    it('raw texts array passes through as-is (advanced form)', () => {
+      const raw = [{ position: 0.7, id: 'fixed-id', text: 'raw' }];
+      const { arrowLabel } = buildObjectFields({
+        ...base,
+        extraFields: { ...base.extraFields, texts: raw },
+      });
+      assert.equal(arrowLabel.texts, raw);
+      assert.equal(arrowLabel.echo, undefined);
+    });
+
+    it('texts must be an array when provided', () => {
+      assert.throws(
+        () => buildObjectFields({ ...base, extraFields: { ...base.extraFields, texts: 'nope' } }),
+        /arrow\.texts must be an array/
+      );
+    });
+
+    it('label text over 500 characters throws', () => {
+      assert.throws(
+        () => buildObjectFields({ ...base, extraFields: { ...base.extraFields, text: 'a'.repeat(501) } }),
+        /at most 500 characters/
+      );
+    });
+
+    it('invalid labelSide throws with the field name', () => {
+      assert.throws(
+        () => buildObjectFields({ ...base, extraFields: { ...base.extraFields, text: 'x', labelSide: 'diagonal' } }),
+        /arrow\.labelSide/
+      );
+    });
+
+    it('non-finite textPosition throws', () => {
+      assert.throws(
+        () => buildObjectFields({ ...base, extraFields: { ...base.extraFields, text: 'x', textPosition: 'abc' } }),
+        /arrow\.textPosition must be a finite number/
+      );
+    });
+
+    it('fontSize out of range throws', () => {
+      assert.throws(
+        () => buildObjectFields({ ...base, extraFields: { ...base.extraFields, text: 'x', fontSize: 0 } }),
+        /arrow\.fontSize must be a finite number in \[1\.\.200\]/
+      );
+    });
+
+    it('label options without text are ignored with a warning', () => {
+      const { arrowLabel, warnings } = buildObjectFields({
+        ...base,
+        extraFields: { ...base.extraFields, textColor: 'red6', fontSize: 12 },
+      });
+      assert.equal(arrowLabel, null);
+      assert.ok(warnings.some((w) => /arrow\.textColor\/fontSize ignored \(no label text\)/.test(w)), JSON.stringify(warnings));
+    });
+
+    it('textless arrow stays label-free (no warnings, no doc text)', () => {
+      const { text, arrowLabel, warnings } = buildObjectFields({ ...base });
+      assert.equal(text, null);
+      assert.equal(arrowLabel, null);
+      assert.deepEqual(warnings, []);
+    });
+  });
+
   describe('frame `labelText` validation', () => {
     it('defaults labelText to "Frame" when not provided (matches addFrame)', () => {
       const { fields } = buildObjectFields(

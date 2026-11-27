@@ -811,49 +811,125 @@ async function setDocumentRuns(session, docId, nodes, { replace = false } = {}) 
  * first, because createFromString() appends to existing content rather than
  * replacing it.
  *
- * Note: backendService.add() creates the object with a documentId, but the
- * document itself is created asynchronously. We wait for it to appear, then
- * call createFromString() to set its content.
+ * RCA (2026-11-27, silent text-loss class): the old implementation polled up
+ * to 5s for the document entry to be created by backendService.add(). On
+ * current app builds that async creation NEVER fires for page-invented
+ * documentIds (probe: every poll burned the full 5s), and on boards where the
+ * entries DO materialize the poll can succeed while the entry is still
+ * mid-initialization — createFromString() then appends into a document the
+ * initializer subsequently resets, and the text is silently lost. The write
+ * is now deterministic: delete any existing entry first (so createFromString
+ * always INSERTS fresh — it creates the entry itself when absent, verified by
+ * probe), then write + read the content back in one eval. `replace` keeps its
+ * meaning for updateText and only forces the delete+settle even when the
+ * probe says the entry is absent.
+ *
+ * @returns {{ ok: true, verified: boolean, hadEntry: boolean }} — verified is
+ *   false when the read-back could not confirm the written text; callers that
+ *   care (addObjects) surface a warning instead of failing silently.
  */
 async function setDocumentText(session, docId, text, { replace = false } = {}) {
-  // Wait for the document to be created by backendService.add() (async)
-  const deadline = Date.now() + 5000;
-  let docExists = false;
-  while (Date.now() < deadline) {
-    docExists = await session.evaluate(
-      `(() => {
-        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
-        return yDocs.has(${JSON.stringify(docId)});
-      })()`
-    );
-    if (docExists) break;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-
-  // For updates: delete the old document so createFromString creates fresh
-  if (replace) {
-    await session.evaluate(
-      `(() => {
-        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
-        yDocs.delete(${JSON.stringify(docId)});
-      })()`
-    );
-    // Wait for deletion to process
+  // Step 1: probe + delete any existing entry. Yjs map delete on a missing
+  // key is a no-op, so this is safe for fresh docIds too.
+  const probe = await session.evaluate(
+    `(() => {
+      const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+      const had = yDocs.has(${JSON.stringify(docId)});
+      if (had) yDocs.delete(${JSON.stringify(docId)});
+      return { had };
+    })()`
+  );
+  const hadEntry = probe?.had === true;
+  if (hadEntry) {
+    // Give the app's observers a beat to react to the deletion before the
+    // entry is re-created (same settle the replace path always used).
+    await new Promise((r) => setTimeout(r, 200));
+  } else if (replace) {
     await new Promise((r) => setTimeout(r, 200));
   }
 
-  // Use singleDocumentStore.createFromString() — the proper Holst API
+  // Step 2: write + read back in the SAME eval — atomic from the app's POV,
+  // no window where an empty entry is visible to the initializer.
   const result = await session.evaluate(
     `(() => {
       try {
+        const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
         const sds = window.ds.store.objectBuilder.singleDocumentStore;
         sds.createFromString(${JSON.stringify(docId)}, ${JSON.stringify(text)});
-        return { ok: true };
+        let content = null;
+        const v = yDocs.get(${JSON.stringify(docId)});
+        if (v) {
+          try { content = JSON.stringify(v.toJSON()); } catch (e) {
+            try { content = String(v); } catch (e2) { content = null; }
+          }
+        }
+        return { ok: true, has: yDocs.has(${JSON.stringify(docId)}), content };
       } catch (e) { return { __error: String(e), stack: e.stack }; }
     })()`
   );
   if (result?.__error) throw new Error(result.__error + (result.stack ? '\n' + result.stack : ''));
-  return result;
+  const expected = JSON.stringify(text);
+  const verified =
+    result.has === true &&
+    typeof result.content === 'string' &&
+    (result.content === expected || result.content.includes(text));
+  return { ok: true, verified, hadEntry };
+}
+
+/**
+ * Read back document contents for a set of docIds in ONE eval.
+ * @returns {Object<string, { has: boolean, content: string|null }>}
+ */
+async function readDocContents(session, docIds) {
+  const result = await session.evaluate(
+    `(() => {
+      const yDocs = window.ds.yPersistence.yDoc.getMap('documents');
+      const out = {};
+      for (const docId of ${JSON.stringify(docIds)}) {
+        let content = null;
+        const v = yDocs.get(docId);
+        if (v) {
+          try { content = JSON.stringify(v.toJSON()); } catch (e) {
+            try { content = String(v); } catch (e2) { content = null; }
+          }
+        }
+        out[docId] = { has: yDocs.has(docId), content };
+      }
+      return out;
+    })()`
+  );
+  return result && typeof result === 'object' ? result : {};
+}
+
+/**
+ * Durability predicate for a batch text target: the entry must exist and (for
+ * non-empty text) its read-back content must contain the expected text. Empty
+ * docs (needsEmptyDoc) only require the entry to exist.
+ */
+function docContentOk(t, r) {
+  if (!r || r.has !== true) return false;
+  if (t.text === '') return true;
+  const expected = JSON.stringify(t.text);
+  return typeof r.content === 'string' && (r.content === expected || r.content.includes(t.text));
+}
+
+/**
+ * Batch durability pass for addObjects text writes: read back every doc in
+ * ONE eval, re-write (delete-first) the ones that lost their content, then
+ * re-check. Never throws on mismatch — the caller decides how to report.
+ *
+ * @param {Array<{index: number, docId: string, text: string}>} targets
+ * @returns {Promise<Array<{index: number, docId: string, text: string}>>}
+ *   targets that STILL fail the check after the heal
+ */
+async function verifyAndHealDocs(session, targets) {
+  if (!targets.length) return [];
+  const read1 = await readDocContents(session, targets.map((t) => t.docId));
+  const bad = targets.filter((t) => !docContentOk(t, read1[t.docId]));
+  if (!bad.length) return [];
+  for (const t of bad) await setDocumentText(session, t.docId, t.text);
+  const read2 = await readDocContents(session, bad.map((t) => t.docId));
+  return bad.filter((t) => !docContentOk(t, read2[t.docId]));
 }
 
 /**
@@ -1929,7 +2005,8 @@ export function normalizeColorField(value) {
  * @param {number} zIndex — the zIndex to assign (caller computes baseZ + i)
  * @param {string|null} [parentId] — parent frame id; addObjects resolves the
  *   batch `{ ref: N }` form to an id before calling
- * @returns {{ fields: object, docId: string|null, text: string|null, warnings: string[] }}
+ * @returns {{ fields: object, docId: string|null, text: string|null, arrowLabel: object|null, warnings: string[] }}
+ *   arrowLabel is non-null only for arrows with label inputs (see extractArrowLabel)
  */
 export function buildObjectFields(item, zIndex, parentId = null) {
   if (!item || typeof item !== 'object') {
@@ -2024,6 +2101,16 @@ export function buildObjectFields(item, zIndex, parentId = null) {
     text = null;
   }
 
+  // Arrow labels are NOT documents: the label lives in the `texts` field and
+  // is written by a post-creation direct-Y patch (see extractArrowLabel).
+  // Clear `text` so addObjects does not create a document the arrow never
+  // renders (and never displays).
+  let arrowLabel = null;
+  if (item.type === 'arrow') {
+    arrowLabel = extractArrowLabel(safeExtra, text, typeWarnings);
+    text = null;
+  }
+
   // Core fields are spread LAST so they always win, even if sanitizing were
   // bypassed. This is the defensive fix for the clobbering bug.
   const fields = {
@@ -2044,7 +2131,7 @@ export function buildObjectFields(item, zIndex, parentId = null) {
     fields.textScale = 0.7346875;
   }
 
-  return { fields, docId, text, warnings: typeWarnings };
+  return { fields, docId, text, arrowLabel, warnings: typeWarnings };
 }
 
 /**
@@ -2148,13 +2235,12 @@ function validateAndNormalizeTypeFields(type, safeExtra, text, warnings = []) {
       if (safeExtra.arrowType == null) safeExtra.arrowType = 'elbow';
       if (safeExtra.strokeColor !== undefined) safeExtra.strokeColor = normalizeColorField(safeExtra.strokeColor);
       if (safeExtra.textColor !== undefined) safeExtra.textColor = normalizeColorField(safeExtra.textColor);
-      for (const k of ['texts', 'textColor', 'fontSize', 'textRotated']) {
-        if (safeExtra[k] !== undefined) {
-          throw new Error(
-            `buildObjectFields: arrow.${k} is not supported in addObjects (arrow labels need a post-creation direct-Y write; use addArrow)`
-          );
-        }
-      }
+      // Label keys (text/texts/textColor/fontSize/textRotated/textPosition/
+      // labelSide) are accepted and handled by extractArrowLabel in
+      // buildObjectFields: they must NOT go into the creation payload (the
+      // client drops them there; a stray `text` field even pollutes the
+      // object) — they are written by a post-creation direct-Y patch, the
+      // same mechanism as addArrow.
       break;
     }
     case 'frame': {
@@ -2281,6 +2367,17 @@ function itemRect(it) {
  * frame in the batch is never parented to it). Frames themselves are never
  * auto-parented. Arrows attach only when both endpoints land in the same
  * frame (see addArrow). The response items echo the effective `parentId`.
+ *
+ * Arrow labels: an arrow item may carry `text` (extraFields or top-level)
+ * plus `textPosition` / `textColor` / `fontSize` / `textRotated` / `labelSide`
+ * — they are normalized like addArrow and written by a post-creation
+ * direct-Y patch (label fields are silently dropped by the creation payload).
+ * The response item echoes `label: { text, position }` for labeled arrows.
+ *
+ * Text durability: every text write is delete-first + insert + read-back
+ * verified (setDocumentText RCA), re-checked after the batch flush; anything
+ * that cannot be verified is reported in `warnings` — text loss is never
+ * silent.
  *
  * For very large batches (hundreds of objects) consider chunking at ~50 items
  * per call to keep the eval payload sane.
@@ -2416,7 +2513,7 @@ export async function addObjects(boardId, items) {
     // board in the same eval.
     const built = items.map((it, i) => {
       const explicit = typeof it.parentId === 'string' && it.parentId !== '' ? it.parentId : null;
-      const { fields, text, warnings: buildWarnings } = buildObjectFields(it, 0, explicit); // zIndex placeholder
+      const { fields, text, arrowLabel, warnings: buildWarnings } = buildObjectFields(it, 0, explicit); // zIndex placeholder
       for (const w of buildWarnings) warnings.push(`items[${i}]: ${w}`);
       let auto;
       if (it.type === 'frame') {
@@ -2426,7 +2523,7 @@ export async function addObjects(boardId, items) {
       } else {
         auto = explicit != null ? { kind: 'none' } : { kind: 'center', rect: itemRect(it) };
       }
-      return { index: i, id: it.id, fields, text, auto };
+      return { index: i, id: it.id, fields, text, auto, arrowLabel };
     });
     // Step 1: ONE evaluate to create ALL objects.
     // Each object gets a fresh UUID + (if it has text) a fresh docId.
@@ -2550,11 +2647,13 @@ export async function addObjects(boardId, items) {
       throw new Error(created.__error + (created.stack ? '\n' + created.stack : ''));
     }
 
-    // Step 2: ONE pass to set text on all text-bearing objects.
-    // setDocumentText already waits for each docId to materialise; calling
-    // it in a tight loop is fine because backendService.add() is sync.
+    // Step 2: text writes — setDocumentText is delete-first + insert +
+    // read-back verified (see its RCA). Collect the text-bearing targets for
+    // the batch verification passes below.
+    const docTargets = [];
     for (const c of created.created) {
       if (c.text != null && c.docId) {
+        docTargets.push({ index: c.index, docId: c.docId, text: c.text });
         await setDocumentText(session, c.docId, c.text);
       } else if (c.needsEmptyDoc && c.docId) {
         // Textless shape: the client requires documentId:string; materialise
@@ -2563,9 +2662,70 @@ export async function addObjects(boardId, items) {
       }
     }
 
-    // Step 3: ONE flush for the entire batch (fast return; client calls
+    // Step 2.5: arrow labels — the creation payload silently drops label
+    // fields (RCA v0.5.0), so they are written by ONE direct-Y patch pass,
+    // exactly like addArrow does for single arrows.
+    const labeled = built.filter((b) => b.arrowLabel);
+    if (labeled.length) {
+      const labelUpdates = labeled.map((b) => ({
+        id: b.id,
+        patch: {
+          texts: b.arrowLabel.texts,
+          ...(b.arrowLabel.textColor != null ? { textColor: b.arrowLabel.textColor } : {}),
+          ...(b.arrowLabel.fontSize != null ? { fontSize: b.arrowLabel.fontSize } : {}),
+          ...(b.arrowLabel.textRotated != null ? { textRotated: b.arrowLabel.textRotated } : {}),
+        },
+      }));
+      const patchRes = await session.evaluate(
+        `(() => {
+          ${PATCH_HELPER}
+          try {
+            const r = applyDirectPatches(${JSON.stringify(labelUpdates)});
+            if (r.missing.length) return { __error: 'addObjects: labeled arrow missing from yDoc storage after creation: ' + r.missing[0] };
+            return { ok: true, applied: r.applied.length };
+          } catch (e) { return { __error: String(e), stack: e.stack }; }
+        })()`
+      );
+      if (patchRes?.__error) throw new Error(patchRes.__error + (patchRes.stack ? '\n' + patchRes.stack : ''));
+      await awaitPatchSynced(session);
+      // Echo the label back on the matching response item (like addArrow).
+      for (const b of labeled) {
+        const c = created.created.find((x) => x.index === b.index);
+        if (c && b.arrowLabel.echo) c.label = b.arrowLabel.echo;
+      }
+    }
+
+    // Step 3: durability pass right after the writes — read back every text
+    // doc, re-write (delete-first) any entry that lost its content.
+    let residual = new Map();
+    for (const t of await verifyAndHealDocs(session, docTargets)) residual.set(t.index, t);
+
+    // Step 4: ONE flush for the entire batch (fast return; client calls
     // flushBoard if it needs sync confirmation — Option B contract).
     await flushNow(session);
+
+    // Step 5: delayed durability checks. The app's async document pipeline
+    // can drain SECONDS after the writes and re-initialize (empty) a freshly
+    // inserted entry — observed 2026-11-27: a verified shape text vanished
+    // within a few seconds of the call. Settle, heal, settle, then a final
+    // read-only check; anything still failing is REPORTED in warnings —
+    // text loss is never silent.
+    if (docTargets.length) {
+      await new Promise((r) => setTimeout(r, 1500));
+      residual = new Map();
+      for (const t of await verifyAndHealDocs(session, docTargets)) residual.set(t.index, t);
+      await new Promise((r) => setTimeout(r, 1500));
+      const finalRead = await readDocContents(session, docTargets.map((t) => t.docId));
+      residual = new Map(
+        docTargets.filter((t) => !docContentOk(t, finalRead[t.docId])).map((t) => [t.index, t])
+      );
+    }
+    for (const t of residual.values()) {
+      warnings.push(
+        `items[${t.index}]: text could not be verified on the board after retries — ` +
+          'call holst_update_text for this object to restore its content'
+      );
+    }
 
     return {
       ok: true,
@@ -3009,6 +3169,87 @@ export function buildArrowTexts(text, position = 0.5, anchor) {
   };
   if (Number.isFinite(anchor) && anchor !== 0) entry.anchor = anchor;
   return [entry];
+}
+
+/**
+ * Pull arrow-label inputs out of the creation fields and normalize them the
+ * same way addArrow does. Accepted inputs (all optional, in extraFields
+ * unless noted): `text` (also accepted top-level, extraFields wins), `texts`
+ * (raw label entries array — advanced form, passed through as-is),
+ * `textPosition`, `textColor`, `fontSize`, `textRotated`, `labelSide`.
+ *
+ * Mutates safeExtra to strip the label keys (the creation payload drops them
+ * silently, and a stray `text` field pollutes the object) and returns
+ * `{ texts, textColor?, fontSize?, textRotated?, echo? }` for the
+ * post-creation direct-Y patch, or null when the arrow carries no label.
+ * Validation errors throw BEFORE any write reaches the board.
+ */
+function extractArrowLabel(safeExtra, topLevelText, warnings = []) {
+  const labelKeys = ['texts', 'text', 'textColor', 'fontSize', 'textRotated', 'textPosition', 'labelSide'];
+  try {
+    const rawTexts = safeExtra.texts;
+    if (rawTexts !== undefined && !Array.isArray(rawTexts)) {
+      throw new Error('arrow.texts must be an array of label entries when provided');
+    }
+    const text = safeExtra.text != null ? safeExtra.text : topLevelText;
+    const hasText = typeof text === 'string' && text.length > 0;
+    if (!hasText && rawTexts == null) {
+      const stray = labelKeys.filter((k) => k !== 'text' && safeExtra[k] !== undefined);
+      if (stray.length) {
+        warnings.push(`arrow.${stray.join('/')} ignored (no label text)`);
+      }
+      return null;
+    }
+    const label = {};
+    if (rawTexts != null) {
+      label.texts = rawTexts;
+    } else {
+      if (text.length > 500) {
+        throw new Error('arrow label text must be a non-empty string of at most 500 characters');
+      }
+      let anchor;
+      if (safeExtra.labelSide != null) {
+        try {
+          anchor = labelSideToAnchor(safeExtra.labelSide);
+        } catch (e) {
+          throw new Error(`arrow.labelSide: ${e.message}`);
+        }
+      }
+      const requestedPos = safeExtra.textPosition != null ? Number(safeExtra.textPosition) : 0.5;
+      if (!Number.isFinite(requestedPos)) {
+        throw new Error(
+          `arrow.textPosition must be a finite number, got ${JSON.stringify(safeExtra.textPosition)}`
+        );
+      }
+      label.texts = buildArrowTexts(text, requestedPos, anchor);
+      label.echo = { text, position: clamp01(requestedPos, 0.5) };
+      if (safeExtra.labelSide != null) label.echo.labelSide = safeExtra.labelSide;
+    }
+    if (safeExtra.textColor != null) {
+      // validateAndNormalizeTypeFields already folded a color NAME into
+      // { color, opacity } for arrows — accept both shapes here.
+      let tc = safeExtra.textColor;
+      if (typeof tc === 'string') {
+        tc = { color: tc, opacity: 1 };
+      } else if (tc && typeof tc === 'object' && typeof tc.color === 'string') {
+        tc = { color: tc.color, opacity: tc.opacity != null ? tc.opacity : 1 };
+      } else {
+        throw new Error('arrow.textColor must be a color name string (same vocabulary as strokeColor)');
+      }
+      label.textColor = tc;
+    }
+    if (safeExtra.fontSize != null) {
+      const fs = Number(safeExtra.fontSize);
+      if (!Number.isFinite(fs) || fs < 1 || fs > 200) {
+        throw new Error('arrow.fontSize must be a finite number in [1..200]');
+      }
+      label.fontSize = fs;
+    }
+    if (safeExtra.textRotated != null) label.textRotated = Boolean(safeExtra.textRotated);
+    return label;
+  } finally {
+    for (const k of labelKeys) delete safeExtra[k];
+  }
 }
 
 /**
