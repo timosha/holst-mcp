@@ -14,7 +14,11 @@
 import * as holst from '../src/holst.js';
 import { browserManager } from '../src/cdp.js';
 
-const BOARD_ID = process.env.HOLST_TEST_BOARD_ID || '12345678-1234-1234-1234-123456789abc';
+const BOARD_ID = process.env.HOLST_TEST_BOARD_ID;
+if (!BOARD_ID) {
+  console.error('Set HOLST_TEST_BOARD_ID to the integration test board');
+  process.exit(1);
+}
 process.env.HOLST_BROWSER_HEADLESS = 'true';
 
 const DRY_RUN = process.argv.includes('--dry-run');

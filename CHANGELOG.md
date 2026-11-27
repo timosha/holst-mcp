@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`add_objects` silently lost text of batch items (2026-11-27 incident: 35 of
   59 objects on a roadmap board rendered empty, server-side `search_text`
   found nothing, response said `ok:true` for every item).** RCA (live probes,
-  board `12345678`): `setDocumentText` polled up to 5s per document for an
+  a roadmap board): `setDocumentText` polled up to 5s per document for an
   entry that `backendService.add()` was supposed to create asynchronously —
   on current app builds that creation NEVER fires for page-invented
   documentIds (every poll burned the full 5s; a 35-item batch paid ~3 minutes
