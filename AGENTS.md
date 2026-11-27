@@ -37,8 +37,7 @@ npm test                  # оба
 ```
 
 Интеграционные тесты и E2E-пробы требуют залогиненный профиль Chromium
-(`HOLST_BROWSER_USER_DATA_DIR`; на машине разработки —
-`~/.holst-mcp/chromium-profile`).
+(`HOLST_BROWSER_USER_DATA_DIR`; по умолчанию — `~/.holst-mcp/chromium-profile`).
 
 Одноразовые диагностические скрипты клади в `.tmp/*.mjs` (пробы читают/пишут
 доски, дампы содержат данные досок) — каталог не коммитится.

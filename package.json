@@ -9,7 +9,6 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "probe": "node src/probe.js",
     "test:unit": "node --test test/unit.test.js",
     "test:integration": "node --test test/integration.test.js",
     "test": "node --test test/unit.test.js && node --test test/integration.test.js"

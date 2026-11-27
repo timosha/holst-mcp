@@ -12,9 +12,13 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
 
 const BOARD_ID = process.env.HOLST_TEST_BOARD_ID;
-const PROFILE_DIR = process.env.HOLST_BROWSER_USER_DATA_DIR || '~/.holst-mcp/chromium-profile';
+const PROFILE_DIR =
+  process.env.HOLST_BROWSER_USER_DATA_DIR ||
+  path.join(os.homedir(), '.holst-mcp', 'chromium-profile');
 
 const shouldRun = !!BOARD_ID;
 const skip = { skip: !shouldRun ? 'Set HOLST_TEST_BOARD_ID to run integration tests' : undefined };
