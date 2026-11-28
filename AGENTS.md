@@ -1,91 +1,79 @@
-# AGENTS.md — правила для агентов в этом репозитории
+# AGENTS.md
 
-Прочти этот файл перед любой работой. Он описывает устройство проекта и
-обязательную дисциплину версий/коммитов — она появилась после инцидента, когда
-три выпущенные версии (v0.14–v0.16) накопились в рабочей дереве незакоммиченными
-и ушли в один 7000-строчный snapshot-коммит (`74c941d`). Не повторяй это.
+Instructions for AI coding agents working in this repository.
 
-## Карта проекта
+## Project
 
-MCP-сервер для белой доски Holst (app.holst.so). Node ESM, без TypeScript.
-Работает через постоянную Chromium-сессию (Playwright/CDP): читает Bearer-токен
-из localStorage, пишет в доску нативным `objectsService` приложения с direct-Y
-fallback.
+MCP server for Holst.so whiteboards (app.holst.so). Node ESM, plain JavaScript
+(no TypeScript). Drives a persistent Chromium session via Playwright/CDP: reads
+the Bearer token from the app's `localStorage`, reads data via in-page
+`/gapi/*` fetches, writes through the app's own `objectsService` with a
+direct-Yjs fallback.
 
-| Файл | Что там |
+| File | Purpose |
 |---|---|
-| `src/server.js` | определения MCP-инструментов (схемы, описания) + stdio-транспорт |
-| `src/holst.js` | вся логика доски: чтение raw-Y, запись, патчи, скриншоты, doctor |
-| `src/cdp.js` | persistent Chromium, пул страниц досок, login-on-demand |
-| `src/config.js` | `HOLST_*` env |
-| `src/policy.js` | политика записи (`HOLST_READ_ONLY`, RW/RO-списки досок) |
-| `src/reference.js` | lookup-справочник (палитра, лимиты) + ресурс `holst://docs/usage` |
-| `CHANGELOG.md` | Keep a Changelog; версия = `package.json` (SemVer) |
+| `src/server.js` | MCP tool definitions + stdio transport |
+| `src/holst.js` | board logic: raw-Y reads, writes, patches, screenshots, doctor |
+| `src/cdp.js` | persistent Chromium, board page pool, login-on-demand |
+| `src/config.js` | `HOLST_*` env vars |
+| `src/policy.js` | write policy (`HOLST_READ_ONLY`, RW/RO board lists) |
+| `src/reference.js` | lookup reference (palette, limits) + `holst://docs/usage` resource |
+| `CHANGELOG.md` | Keep a Changelog; version = `package.json` (SemVer) |
 
-Важный контракт рендера (см. CHANGELOG 0.17.0/0.18.0): клиент Holst при загрузке
-доски валидирует каждый объект zod-схемой и **молча выбрасывает невалидные** —
-для shape/simple-text обязательны `documentId:string` (не null!) и `fixedSize:boolean`
-у shape; цвета — в формате `{color, opacity}`. Любая новая запись объектов обязана
-учитывать это (см. `buildObjectFields` / `validateAndNormalizeTypeFields`).
-
-## Команды
+## Commands
 
 ```bash
-npm run test:unit         # всегда, быстро, без браузера
-npm run test:integration  # пишет в РЕАЛЬНЫЕ доски через браузер; требует профиль
-npm test                  # оба
+npm run test:unit         # always; fast, no browser
+npm run test:integration  # writes to REAL boards; needs HOLST_TEST_BOARD_ID
+                          # and a logged-in Chromium profile (~/.holst-mcp/chromium-profile)
+npm test                  # both
 ```
 
-Интеграционные тесты и E2E-пробы требуют залогиненный профиль Chromium
-(`HOLST_BROWSER_USER_DATA_DIR`; по умолчанию — `~/.holst-mcp/chromium-profile`).
+## Render contract (important)
 
-Одноразовые диагностические скрипты клади в `.tmp/*.mjs` (пробы читают/пишут
-доски, дампы содержат данные досок) — каталог не коммитится.
+On load, the Holst client validates every object against a zod schema and
+silently drops invalid ones:
 
-## Commit discipline — одна выпущенная версия = один коммит
+- `shape`/`simple-text` require `documentId: string` (never `null`); shapes
+  also require `fixedSize: boolean`
+- colors are `{color, opacity}` objects
+- any new object-writing code must respect this — see
+  `buildObjectFields` / `validateAndNormalizeTypeFields`
 
-Версия считается **выпущенной**, как только в `CHANGELOG.md` появилась запись
-`## [X.Y.Z] - дата` и забамплен `package.json`. С этого момента:
+## Commit discipline — one released version = one commit
 
-1. Прогони `npm run test:unit`.
-2. Просмотри `git status` / `git diff` / `git log --oneline -5`; застейджи
-   только файлы, относящиеся к этой версии.
-3. **Предложи пользователю коммит и дождись явного «да».**
-4. После одобрения — закоммить (см. стиль ниже).
+A version is **released** as soon as `CHANGELOG.md` has a `## [X.Y.Z] - date`
+entry and `package.json` is bumped. From that moment:
 
-Жёсткие запреты:
+1. Run `npm run test:unit`.
+2. Review `git status` / `git diff`; stage only files belonging to this version.
+3. Propose the commit to the user and wait for explicit approval.
+4. Never end a session with a released version uncommitted — say so explicitly
+   instead of going silent.
+5. Never push without being asked. Don't mix unrelated changes into one commit.
+   Never commit secrets or `.tmp/` content.
 
-- **Никогда не завершай сессию или ход, оставив выпущенную версию
-  незакоммиченной.** Если пользователь не ответил — прямо скажи об этом в
-  финальном сообщении («vX.Y.Z готова, но не закоммичена»), а не молчи.
-- Не пуши без явной просьбы.
-- Не смешивай несвязанные изменения в одном коммите.
-- Не коммить секреты (токены, email-адреса пользователей) и содержимое `.tmp/`.
-
-Стиль сообщений — как в истории репо (`git log --oneline`): emoji-префикс +
-conventional type, императив, подложка ≤72 символов; в теле — что и почему,
-с упоминанием версии:
+Message style (matches repo history): emoji prefix + conventional type,
+imperative mood, subject ≤ 72 chars:
 
 ```
 ✨ feat: …   🐛 fix: …   🦺 fix: … (hardening)   ♻️ refactor: …
 📝 docs: …   ✅ test: …   🔧 chore: …
 ```
 
-Docs-only изменения (без бампа версии и CHANGELOG) коммитятся как `📝 docs:`
-без релиза — прецедент `c954706`.
+Docs-only changes commit as `📝 docs:` without a release.
 
-## Если обнаружил накопленный дрейф
+## Versioning
 
-Если HEAD-версия (`git show HEAD:package.json`) отстаёт от рабочей, а в
-CHANGELOG несколько выпущенных, но незакоммиченных версий — **явно подними это
-пользователю** и предложи snapshot-коммит с разбивкой по версиям в сообщении
-(прецедент: `74c941d`, v0.14→v0.18). Не молча тащи чужой накопленный объём в
-свой коммит и не оставляй его на потом.
+- Feature/fix → new `CHANGELOG.md` entry + `package.json` bump + a commit per
+  the rules above. Prefer several small version commits over one huge one.
+- CHANGELOG entries explain cause and mechanics (RCA), not just what was done.
+- If you find several released-but-uncommitted versions accumulated in the
+  working tree, raise it explicitly and propose a snapshot commit split by
+  version. Never silently absorb someone else's accumulated work.
 
-## Ведение версий
+## Hygiene
 
-- Фича/фикс → новая запись в CHANGELOG (`Added`/`Fixed`/`Changed`/…), bump
-  `package.json`, коммит по правилам выше. Мелкие версии чаще — лучше
-  несколько маленьких версионных коммитов, чем один огромный.
-- В CHANGELOG пиши причину и механику (RCA), а не только «что сделал» —
-  по образцу существующих записей.
+- One-off diagnostic scripts go to `.tmp/` (never committed) — probes read and
+  write real boards, and their dumps contain board data.
+- Never commit tokens, user emails, or board dumps.
