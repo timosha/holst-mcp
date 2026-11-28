@@ -1,6 +1,6 @@
 {
   "name": "holst-mcp",
-  "version": "0.19.0",
+  "version": "0.19.1",
   "description": "MCP server for Holst.so — reads and writes to Holst whiteboards via a persistent Chromium session",
   "type": "module",
   "license": "MIT",

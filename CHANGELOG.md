@@ -4,6 +4,42 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1] - 2026-11-28
+
+### Fixed
+- **Stale sync-tier claims across all docs.** README.md, README.ru.md, the
+  `holst_flush_board` tool description and the bundled skill said 4 write
+  tools call `flushNow()` before returning and 8 return silently — that
+  enumeration drifted as tools were added and even contradicted itself
+  between files. Verified against the `flushNow` call sites in
+  `src/holst.js`: the real split is **5** (`add_sticker`, `add_shape`,
+  `add_simple_text`, `update_text`, `add_objects`) vs **9** (`add_arrow`,
+  `add_frame`, `add_stamp`, `delete_object`, `delete_objects`,
+  `move_object`, `resize_object`, `set_color`, `set_z_order`), and **no
+  write tool waits for a server ack** — only `holst_flush_board` does
+  (the "direct-Y write waits for the server ack" tier claimed for
+  `move_object`/`resize_object`/`set_color` does not exist in current
+  code). All four doc sites now carry the verified split.
+- **`reference.js` limits section contradicted its own workflow hints.**
+  The limits line said "arrow labels and `runs` are unavailable in bulk
+  `add_objects`" while `extractArrowLabel` accepts label keys — arrow
+  labels ARE supported in bulk (`extraFields.text` + label fields, the
+  response item carries `label: { text, position }`); only `runs` are
+  unavailable in bulk. Line corrected.
+- **`add_objects` description said arrow `x`/`y` are optional** while its
+  input schema requires `type`/`x`/`y` for every item — description
+  aligned with the schema.
+
+### Added
+- **Bundled agent skill `skills/holst-mcp/` is now tracked in git and
+  matches the server surface (24 tools).** Documents the 6 previously
+  missing tools (`screenshot`, `measure_text`, `delete_objects`,
+  `set_z_order`, `doctor`, `reference`), replaces the obsolete two-phase
+  arrow recipe with one-batch `{ref}` endpoints, adds frames/`parentId`
+  semantics, makes `holst_doctor` the first diagnostic step, and collapses
+  the flush discipline to one rule with the per-tool tier list kept in a
+  single place (TOOLS.md "Sync") so it can no longer drift file by file.
+
 ## [0.19.0] - 2026-11-27
 
 ### Fixed
