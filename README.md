@@ -62,8 +62,10 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 > direction; requires `text`; if it renders mirrored for your arrow direction, use the
 > opposite value). Elbow arrows additionally take
 > `elbowMidwayControls`: an array of ≤100 `{ x, y }` points where exactly one coordinate
-> is non-null, subject to the elbow corridor constraints. Labels are not available in
-> `add_objects` bulk payloads — passing them there fails with a loud error.
+> is non-null, subject to the elbow corridor constraints. Labels also work in `add_objects`
+> bulk payloads: put `text` (plus `textPosition` / `textColor` / `fontSize` / `textRotated` /
+> `labelSide`) in the arrow item's `extraFields` — applied as a post-patch, the response item
+> carries `label: { text, position }`. (`runs` remain unavailable in bulk.)
 
 > **Styled runs:** `add_sticker`, `add_shape`, `add_simple_text` and `update_text` accept
 > an optional `runs` array — `[{ "text": "...", "color": "#RRGGBB", "bold": true,
@@ -110,15 +112,14 @@ By default, it uses `https://app.holst.so`. For an internal staging environment,
 > updates and repaints. Board pages are pooled per board (`HOLST_POOL_SIZE`,
 > `HOLST_POOL_TTL_MS`), so switching back to a recently used board is near-instant.
 
-Write tools send mutations immediately but **do not wait for sync confirmation**. Some of them
-call `flushNow()` (flush throttled updates + force WS sync, without polling) before returning:
-`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. `move_object`, `resize_object`
-and `set_color` write directly into the Yjs structures and **wait for the server ack** (up to 5s,
-with a fallback flush — they never hang): a direct-Y write must be confirmed before the browser
-context is released, otherwise the pending sync can be dropped. The remaining write tools
-(`add_arrow`, `add_frame`, `add_stamp`, `delete_object`) return without any
-flush — for these, calling `holst_flush_board` after a series of calls is **mandatory**, otherwise
-throttled updates may never reach the server at all.
+Write tools send mutations immediately but **do not wait for sync confirmation**. Five of them —
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` — call `flushNow()`
+(flush throttled updates + force WS sync, without polling) before returning: their mutations are
+dispatched toward the server, but sync is not confirmed. The remaining nine
+(`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `set_z_order`,
+`delete_object`, `delete_objects`) return without any flush — throttled updates sit locally until
+something sends them. No write tool waits for a server ack; for the nine, calling `holst_flush_board`
+after a series of calls is **mandatory**, otherwise throttled updates may never reach the server at all.
 
 After a series of write calls, the client should call `holst_flush_board` once to guarantee
 that the changes have reached the server before reading (`get_board_content`, `get_board_summary`,
@@ -254,10 +255,9 @@ Write tools do not wait for sync confirmation — this gives ~8× speedup on bul
 (27 objects → ~4s instead of 30–40s). Inside `src/holst.js`, synchronization is split into two functions:
 
 - `flushNow(session)` — flush throttled updates + `forceSync()`, without polling. Called by the write tools
-  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, and (followed by a server-ack wait) by
-  `move_object`, `resize_object`, `set_color` — their direct-Y writes (`transact` with origin
-  `WITHOUT_HISTORY`) must reach the server before the browser context is released. The remaining write tools
-  (`add_arrow`, `add_frame`, `add_stamp`, `delete_object`)
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` before returning — without a
+  server-ack wait. The remaining write tools (`add_arrow`, `add_frame`, `add_stamp`, `move_object`,
+  `resize_object`, `set_color`, `set_z_order`, `delete_object`, `delete_objects`)
   do not call `flushNow` — for them, a flush is only performed by an explicit call to `holst_flush_board`.
 - `awaitSynced(session)` — poll `hasUnsyncedChanges$` until it's `false` (or a 5s timeout).
 - `flushBoard(boardId)` — exported wrapper: `getBoardSession` → `flushNow` → `awaitSynced` → release.
@@ -520,7 +520,7 @@ the board or ending the session. Safe to call with no pending changes.
 
 ## Caveats
 
-- **Write tools do not wait for sync (with Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` return after `flushNow` (mutations sent, no confirmation). `move_object`, `resize_object`, `set_color` additionally wait for the server ack (up to 5s) — their direct-Y writes would otherwise risk being dropped on context teardown. `add_arrow`, `add_frame`, `add_stamp`, `delete_object` don't even call `flushNow` — throttled updates will only be sent on an explicit `holst_flush_board`. After a series of write calls, call `holst_flush_board` once before reading or finishing. A read immediately after a write without a flush may return stale data (if a `reloadFromServer` occurred).
+- **Write tools do not wait for sync (with Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` return after `flushNow` (mutations sent, no confirmation). The remaining nine (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `set_z_order`, `delete_object`, `delete_objects`) don't even call `flushNow` — throttled updates will only be sent on an explicit `holst_flush_board`. No write tool waits for a server ack. After a series of write calls, call `holst_flush_board` once before reading or finishing. A read immediately after a write without a flush may return stale data (if a `reloadFromServer` occurred).
 - **The Holst schema may change.** If the share keys (`documents`, `objects`), Yjs types, or window globals (`window.ds`, `window.Yjs`) change, `src/holst.js` needs to be updated.
 - **The Bearer token is rotated on logout.** If the user logs out, the MCP server will open Chromium and prompt them to log in again.
 - **A single Chromium profile cannot be opened in parallel.** The MCP server serializes access to `HOLST_BROWSER_USER_DATA_DIR` to avoid `SingletonLock`.
@@ -558,6 +558,24 @@ src/
 bin/
 └── open-holst-browser.sh  # Opens the persistent Chromium profile
 ```
+
+## Agent skill
+
+A ready-to-use [opencode](https://opencode.ai) skill ships in
+[`skills/holst-mcp/`](skills/holst-mcp/) — it teaches coding agents how to
+drive this server correctly (the flush discipline, bulk writes, same-batch
+arrow attachment via `{ref}` endpoints, failure diagnostics).
+
+Install it for your agent:
+
+```bash
+cp -r skills/holst-mcp ~/.config/opencode/skills/
+```
+
+## Acknowledgments
+
+- Based on [Niversdack/holst-mcp](https://github.com/Niversdack/holst-mcp) — this project started as a fork of it.
+- Some ideas were borrowed from another fork, [Erliz/holst-mcp](https://github.com/Erliz/holst-mcp).
 
 ## License
 

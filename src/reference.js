@@ -135,7 +135,7 @@ function buildLimitsSection() {
     '- `letterSpacing`: −10..100 px.',
     '- `zIndex` (`holst_set_z_order`): −10 000 000 .. 10 000 000; либо `placement` `front`/`back` среди сиблингов.',
     '- `holst_add_objects.items`: minItems 1, без жёсткого максимума — рекомендуются партии по ~50 элементов.',
-    '- Подписи стрелок и `runs` недоступны в bulk-payload `add_objects` — только через выделенные инструменты.',
+    '- Подписи стрелок доступны в bulk-payload add_objects: extraFields.text + textPosition/textColor/fontSize/textRotated/labelSide (ответ содержит label); runs в bulk недоступны',
   ].join('\n');
 }
 

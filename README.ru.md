@@ -62,8 +62,10 @@ MCP-сервер для работы с досками Holst.so через Claud
 > стрелки start→end; требует `text`; если подпись встала зеркально для вашего направления
 > стрелки — возьмите противоположное значение). Elbow-стрелки
 > дополнительно принимают `elbowMidwayControls`: массив из ≤100 точек `{ x, y }`, где ровно
-> одна координата не-null, с учётом corridor-ограничений elbow. Лейблы недоступны в
-> bulk-payload `add_objects` — передача там падает с громкой ошибкой.
+> одна координата не-null, с учётом corridor-ограничений elbow. Лейблы работают и в
+> bulk-payload `add_objects`: положи `text` (плюс `textPosition` / `textColor` / `fontSize` /
+> `textRotated` / `labelSide`) в `extraFields` элемента-стрелки — применяется пост-патчем,
+> элемент ответа содержит `label: { text, position }`. (`runs` в bulk недоступны.)
 
 > **Стилизованные runs:** `add_sticker`, `add_shape`, `add_simple_text` и `update_text`
 > принимают опциональный массив `runs` — `[{ "text": "...", "color": "#RRGGBB", "bold": true,
@@ -111,15 +113,15 @@ MCP-сервер для работы с досками Holst.so через Claud
 > досок пулятся по доске (`HOLST_POOL_SIZE`, `HOLST_POOL_TTL_MS`) — возврат на
 > недавно открытую доску почти мгновенный.
 
-Write-тулзы отправляют мутации сразу, но **не ждут подтверждения синхронизации**. Часть из них
-вызывает `flushNow()` (flush throttled updates + force WS sync, без poll) перед возвратом:
-`add_sticker`, `add_shape`, `add_simple_text`, `update_text`. `move_object`, `resize_object`
-и `set_color` пишут напрямую в Yjs-структуры и **ждут подтверждения от сервера** (до 5с,
-с fallback-flush — не зависают): direct-Y запись нужно подтвердить до освобождения контекста
-браузера, иначе pending-sync может быть потерян. Остальные write-тулзы
-(`add_arrow`, `add_frame`, `add_stamp`, `delete_object`) возвращаются без какого-либо
-flush — для них `holst_flush_board` после серии вызовов **обязателен**, иначе throttled-обновления
-могут не уйти на сервер вовсе.
+Write-тулзы отправляют мутации сразу, но **не ждут подтверждения синхронизации**. Пять из них —
+`add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` — вызывают `flushNow()`
+(flush throttled updates + force WS sync, без poll) перед возвратом: их мутации уходят в сторону
+сервера, но sync не подтверждён. Остальные девять (`add_arrow`, `add_frame`, `add_stamp`,
+`move_object`, `resize_object`, `set_color`, `set_z_order`, `delete_object`, `delete_objects`)
+возвращаются без какого-либо flush — throttled-обновления лежат локально, пока их что-то не
+вытолкнет. Ни один write-инструмент не ждёт подтверждения от сервера; для этих девяти вызов
+`holst_flush_board` после серии вызовов **обязателен**, иначе throttled-обновления могут не уйти
+на сервер вовсе.
 
 После серии write-вызовов клиент должен вызвать `holst_flush_board` один раз, чтобы гарантировать,
 что изменения дошли до сервера перед чтением (`get_board_content`, `get_board_summary`,
@@ -255,10 +257,9 @@ Write-тулзы не ждут подтверждения синхронизац
 (27 объектов → ~4s вместо 30–40s). Внутри `src/holst.js` синхронизация разрезана на две функции:
 
 - `flushNow(session)` — flush throttled updates + `forceSync()`, без poll. Вызывается write-тулзами
-  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, а (с последующим ожиданием ack от сервера) —
-  `move_object`, `resize_object`, `set_color`: их direct-Y записи (`transact` с origin
-  `WITHOUT_HISTORY`) должны дойти до сервера до освобождения контекста браузера. Остальные write-тулзы
-  (`add_arrow`, `add_frame`, `add_stamp`, `delete_object`)
+  `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` перед возвратом — без
+  ожидания ack от сервера. Остальные write-тулзы (`add_arrow`, `add_frame`, `add_stamp`, `move_object`,
+  `resize_object`, `set_color`, `set_z_order`, `delete_object`, `delete_objects`)
   не вызывают `flushNow` — для них flush выполняется только при явном вызове `holst_flush_board`.
 - `awaitSynced(session)` — poll `hasUnsyncedChanges$` пока не `false` (или 5s timeout).
 - `flushBoard(boardId)` — экспортируемая обёртка: `getBoardSession` → `flushNow` → `awaitSynced` → release.
@@ -523,7 +524,7 @@ Y.Text из строки и заменяет старый документ), н�
 
 ## Подводные камни
 
-- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text` возвращаются после `flushNow` (мутации отправлены, без подтверждения). `move_object`, `resize_object`, `set_color` дополнительно ждут подтверждения от сервера (до 5с) — их direct-Y записи иначе могут быть потеряны при освобождении контекста. `add_arrow`, `add_frame`, `add_stamp`, `delete_object` не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
+- **Write-тулзы не ждут sync (с Option B).** `add_sticker`, `add_shape`, `add_simple_text`, `update_text`, `add_objects` возвращаются после `flushNow` (мутации отправлены, без подтверждения). Остальные девять (`add_arrow`, `add_frame`, `add_stamp`, `move_object`, `resize_object`, `set_color`, `set_z_order`, `delete_object`, `delete_objects`) не вызывают даже `flushNow` — throttled-обновления уйдут только при явном `holst_flush_board`. Ни один write-инструмент не ждёт подтверждения от сервера. После серии write-вызовов вызови `holst_flush_board` один раз перед чтением или завершением. Чтение сразу после write без flush может вернуть stale-данные (если был `reloadFromServer`).
 - **Схема Holst может измениться.** Если изменятся share-ключи (`documents`, `objects`), Yjs-типы или window-глобалы (`window.ds`, `window.Yjs`), нужно править `src/holst.js`.
 - **Bearer-токен ротируется при логауте.** Если пользователь разлогинился, MCP откроет Chromium и попросит снова войти.
 - **Один профиль Chromium нельзя открыть параллельно.** MCP сериализует доступ к `HOLST_BROWSER_USER_DATA_DIR`, чтобы не ловить `SingletonLock`.
@@ -561,6 +562,24 @@ src/
 bin/
 └── open-holst-browser.sh  # Открывает persistent Chromium profile
 ```
+
+## Агентский skill
+
+В [`skills/holst-mcp/`](skills/holst-mcp/) лежит готовый
+[opencode](https://opencode.ai)-skill — он учит кодинг-агентов правильно
+работать с этим сервером (дисциплина flush, bulk-записи, стрелки в одной партии через
+`{ref}`-концы, диагностика ошибок).
+
+Установка:
+
+```bash
+cp -r skills/holst-mcp ~/.config/opencode/skills/
+```
+
+## Благодарности
+
+- Основано на [Niversdack/holst-mcp](https://github.com/Niversdack/holst-mcp) — проект начинался как его форк.
+- Часть идей взята из другого форка — [Erliz/holst-mcp](https://github.com/Erliz/holst-mcp).
 
 ## Лицензия
 

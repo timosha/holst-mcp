@@ -226,7 +226,7 @@ const TOOLS = [
     name: 'holst_add_objects',
     description:
       'Массовое создание объектов (стикеры, фигуры, текст, стрелки, фреймы, штампы) за один round-trip. ~10-20x быстрее, чем вызывать add_sticker / add_shape / и т.п. N раз. Используй для bulk-создания. Изменения отправляются сразу, но НЕ ждут подтверждения синхронизации — вызови holst_flush_board после серии записей. ' +
-      'Стрелки: x/y не обязательны (position {0,0}, геометрия живёт в концах). Концы стрелки: { ref: <индекс items> } — ссылка на элемент этой же партии, { objectId } — авто-якорь на границе объекта (середина стороны, обращённой ко второму концу), { x, y } — свободная точка. ' +
+      'Стрелки: x/y обязательны, как у всех элементов (type/x/y требует схема). Концы стрелки: { ref: <индекс items> } — ссылка на элемент этой же партии, { objectId } — авто-якорь на границе объекта (середина стороны, обращённой ко второму концу), { x, y } — свободная точка. ' +
       'Подписи стрелок: extraFields.text (или верхнеуровневый text у стрелки) + textPosition/textColor/fontSize/textRotated/labelSide — пишутся отдельным патчем после создания; элемент ответа содержит label:{text,position}. ' +
       'Пример партии: [{ "type": "shape", "x": 0, "y": 0, "text": "A" }, { "type": "shape", "x": 400, "y": 0, "text": "B" }, { "type": "arrow", "extraFields": { "start": { "ref": 0 }, "end": { "ref": 1 } } }]. ' +
       'simple-text без явных width/height — якорь по центру + предупреждение. Несуществующий objectId в конце стрелки — не ошибка: якорь {0.5,0.5} + предупреждение (warnings) в ответе. ' +
@@ -645,9 +645,7 @@ const TOOLS = [
     name: 'holst_flush_board',
     description:
       'Дождаться синхронизации всех pending-записей на доске с сервером. ' +
-      'Write-инструменты (add_sticker, add_shape, add_simple_text, update_text, ' +
-      'add_frame, add_stamp, move_object, resize_object, set_color, delete_object) ' +
-      'возвращаются сразу после отправки мутаций и НЕ ждут подтверждения синхронизации. ' +
+      'Ни один write-инструмент не ждёт подтверждения синхронизации: add_sticker, add_shape, add_simple_text, update_text, add_objects отправляют мутации перед возвратом; add_arrow, add_frame, add_stamp, delete_object, delete_objects, move_object, resize_object, set_color, set_z_order держат изменения локально до явного flush. ' +
       'После серии write-вызовов вызови holst_flush_board ОДИН раз, чтобы ' +
       'гарантировать, что все изменения дошли до сервера перед чтением (get_board_content, ' +
       'get_board_summary, search_text) или завершением сессии. Безопасно вызывать, ' +
