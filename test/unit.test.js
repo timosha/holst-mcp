@@ -3,7 +3,7 @@
 
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, hostname } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,6 +17,7 @@ import {
   computeBorderAnchor,
   deriveAnchorFromRelative,
   resolveArrow,
+  withAuthRetry,
 } from '../src/logic.js';
 import {
   assertCoord,
@@ -67,17 +68,30 @@ import {
   computeCameraFit,
   decodeBitmapDims,
   doctor,
+  HolstAuthError,
+  isAuthError,
+  gapiInPage,
+  getLastAuthOkAt,
+  resetGapiCache,
 } from '../src/holst.js';
 import {
+  BrowserManager,
   browserManager,
+  buildLaunchOptions,
+  checkSessionAlive,
   clearStaleSingletonLocks,
+  formatUserAgent,
+  parseChromiumVersionFromPlist,
   poolKeyFor,
+  probeAuthToken,
   evictIfNeeded,
   armTtl,
   clearTtl,
   clearPool,
+  resolveBrowserUserAgent,
   singleFlight,
 } from '../src/cdp.js';
+import { log, resetLogCacheForTests } from '../src/log.js';
 import { getHolstConfig, DEFAULT_POOL_SIZE, DEFAULT_POOL_TTL_MS } from '../src/config.js';
 import { buildReference, buildUsageDoc } from '../src/reference.js';
 import { createServer } from '../src/server.js';
@@ -90,6 +104,12 @@ import {
   sanitizeError,
   DEFAULT_MAX_DUMP_BYTES,
 } from '../src/policy.js';
+
+// cdp.js routes its launch/auth events through log(), whose default sink is
+// ~/.holst-mcp/server.log — unit tests must NEVER write there. Resolve the
+// sink to "off" before anything can log; the log() suite re-enables a temp
+// file via resetLogCacheForTests and restores it afterwards.
+process.env.HOLST_LOG_FILE = 'off';
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -5287,13 +5307,31 @@ describe('doctor (fake session)', () => {
 
   // Fake BrowserManager session: the doctor probes are disambiguated by their
   // in-page markers (__doctorAuth / __doctorNative) and by expr content
-  // (/gapi/current_user for the gapi check, collectRawObjects for the board
-  // content dump).
+  // (/gapi/current_user, /gapi/session/list, csrf_token for the session
+  // check, collectRawObjects for the board content dump).
   function installDoctorSession({ token = true, native = true, ds = true, gapi = 'ok', boardBase = {} } = {}) {
     const session = {
       evaluate: async (expr) => {
-        if (expr.includes('__doctorAuth')) return { __doctorAuth: { token } };
+        if (expr.includes('__doctorAuth')) {
+          return { __doctorAuth: { token }, __doctorUa: 'Test Browser/1.0' };
+        }
+        if (expr.includes('csrf_token')) return { __body: { isAnonymous: !token } };
         if (expr.includes('__doctorNative')) return { __doctorNative: native, __doctorDs: ds };
+        if (expr.includes('/gapi/session/list')) {
+          return {
+            __status: 200,
+            __body: [
+              {
+                isCurrent: true,
+                deviceName: 'Test Mac',
+                deviceOS: 'macOS',
+                location: { city: 'Test City', country: 'TC' },
+                startTime: '2026-01-01T00:00:00Z',
+                lastActiveAt: '2026-01-02T00:00:00Z',
+              },
+            ],
+          };
+        }
         if (expr.includes('/gapi/current_user')) {
           return gapi === 'ok'
             ? { __status: 200, __body: { name: 'Test User', email: 'test@example.com' } }
@@ -5330,6 +5368,7 @@ describe('doctor (fake session)', () => {
         'profile',
         'browser',
         'auth',
+        'session',
         'native',
         'gapi',
       ]);
@@ -5351,7 +5390,13 @@ describe('doctor (fake session)', () => {
       const res = await doctor();
       const auth = res.checks.find((c) => c.name === 'auth');
       assert.equal(auth.pass, false);
-      assert.equal(auth.detail, 'no token (login required)');
+      assert.equal(
+        auth.detail,
+        'no token (login required); server session ANONYMOUS (isAnonymous=true); UA: Test Browser/1.0'
+      );
+      const sessionCheck = res.checks.find((c) => c.name === 'session');
+      assert.ok(sessionCheck, 'session check present');
+      assert.match(sessionCheck.detail, /device: Test Mac \/ macOS/);
       assert.equal(res.ok, false);
       assert.equal(res.verdict, 'degraded');
       assert.equal(
@@ -5430,7 +5475,7 @@ describe('doctor (fake session)', () => {
       assert.ok(board, 'board check present');
       assert.equal(board.pass, true);
       assert.match(board.detail, /2 objects/);
-      assert.equal(res.checks.length, 7);
+      assert.equal(res.checks.length, 8);
       assert.equal(res.verdict, 'healthy');
     } finally {
       restore();
@@ -5507,5 +5552,422 @@ describe('createServer', () => {
     assert.ok(names.includes('holst_doctor'));
     assert.ok(names.includes('holst_reference'));
     await server.close().catch(() => {});
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Auth hardening: browser identity, real session validation, typed auth
+// errors, single retry, persisted log — fake pages only, no browser.
+// ---------------------------------------------------------------------------
+
+describe('browser identity helpers', () => {
+  it('formatUserAgent builds the macOS Chrome UA', () => {
+    assert.equal(
+      formatUserAgent('141.0.7390.0'),
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.7390.0 Safari/537.36'
+    );
+  });
+
+  it('parseChromiumVersionFromPlist extracts CFBundleShortVersionString', () => {
+    const plist = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<plist version="1.0"><dict>',
+      '  <key>CFBundleShortVersionString</key>',
+      '  <string>141.0.7390.0</string>',
+      '  <key>CFBundleVersion</key>',
+      '  <string>7390</string>',
+      '</dict></plist>',
+    ].join('\n');
+    assert.equal(parseChromiumVersionFromPlist(plist), '141.0.7390.0');
+  });
+
+  it('parseChromiumVersionFromPlist falls back to null on garbage / missing key', () => {
+    assert.equal(parseChromiumVersionFromPlist('<key>CFBundleVersion</key><string>7390</string>'), null);
+    assert.equal(parseChromiumVersionFromPlist(''), null);
+    assert.equal(parseChromiumVersionFromPlist(null), null);
+    assert.equal(parseChromiumVersionFromPlist(undefined), null);
+  });
+
+  it('resolveBrowserUserAgent honours HOLST_BROWSER_USER_AGENT verbatim', async () => {
+    const original = process.env.HOLST_BROWSER_USER_AGENT;
+    process.env.HOLST_BROWSER_USER_AGENT = '  TestUA/42 custom-agent  ';
+    try {
+      assert.equal(await resolveBrowserUserAgent(), '  TestUA/42 custom-agent  ');
+    } finally {
+      if (original === undefined) delete process.env.HOLST_BROWSER_USER_AGENT;
+      else process.env.HOLST_BROWSER_USER_AGENT = original;
+    }
+  });
+});
+
+describe('buildLaunchOptions', () => {
+  const config = { browserHeadless: true, browserExecutablePath: '/x/chrome' };
+
+  it('contains userAgent and preserves the headless mapping', () => {
+    const explicit = buildLaunchOptions(config, { headless: false, userAgent: 'UA/1' });
+    assert.equal(explicit.userAgent, 'UA/1');
+    assert.equal(explicit.headless, false, 'explicit headless wins over config');
+    assert.equal(explicit.executablePath, '/x/chrome');
+    assert.deepEqual(explicit.viewport, { width: 1400, height: 900 });
+    assert.deepEqual(explicit.ignoreDefaultArgs, ['--enable-automation']);
+    assert.deepEqual(explicit.args, ['--disable-blink-features=AutomationControlled']);
+
+    const fromConfig = buildLaunchOptions(config, { userAgent: 'UA/2' });
+    assert.equal(fromConfig.headless, true, 'config.browserHeadless is the default');
+    assert.equal(fromConfig.userAgent, 'UA/2');
+
+    const fallback = buildLaunchOptions({}, {});
+    assert.equal(fallback.headless, false, 'headless defaults to false');
+    assert.ok('userAgent' in fallback, 'the userAgent key is always present');
+  });
+});
+
+describe('checkSessionAlive', () => {
+  const makePage = (evaluateResult) => ({ evaluate: async () => evaluateResult });
+
+  it('alive when csrf_token reports isAnonymous:false', async () => {
+    const page = makePage({ __body: { isAnonymous: false, token: 'x' } });
+    assert.deepEqual(await checkSessionAlive(page), { ok: true, alive: true });
+  });
+
+  it('anonymous session → ok with alive:false', async () => {
+    const page = makePage({ __body: { isAnonymous: true } });
+    assert.deepEqual(await checkSessionAlive(page), { ok: true, alive: false });
+  });
+
+  it('in-page fetch failure → ok:false (never read as "logged out")', async () => {
+    const page = makePage({ __fetchError: 'net::ERR_INTERNET_DISCONNECTED' });
+    assert.deepEqual(await checkSessionAlive(page), { ok: false });
+  });
+
+  it('evaluate throw (navigation etc.) → ok:false', async () => {
+    const page = {
+      evaluate: async () => {
+        throw new Error('Execution context was destroyed');
+      },
+    };
+    assert.deepEqual(await checkSessionAlive(page), { ok: false });
+  });
+
+  it('hung page.evaluate → ok:false within the timeout budget (never hangs)', async () => {
+    const started = Date.now();
+    const page = { evaluate: () => new Promise(() => {}) }; // never resolves
+    assert.deepEqual(await checkSessionAlive(page, { timeoutMs: 20 }), { ok: false });
+    assert.ok(Date.now() - started < 5000, `took ${Date.now() - started}ms`);
+  });
+});
+
+describe('probeAuthToken (fake page)', () => {
+  // The token probe evaluates the localStorage expr ('social-auth-store');
+  // checkSessionAlive evaluates the csrf expr ('csrf_token'). reload() makes
+  // a fresh token appear (the SPA mints it from the cookie session on load).
+  function makePage({ tokens, csrfResults }) {
+    let tokenCall = 0;
+    let csrfCall = 0;
+    const state = { tokenCalls: 0, csrfCalls: 0, reloads: 0 };
+    tokens = [...tokens];
+    const page = {
+      state,
+      evaluate: async (expr) => {
+        if (String(expr).includes('csrf_token')) {
+          state.csrfCalls += 1;
+          return csrfResults[Math.min(csrfCall++, csrfResults.length - 1)];
+        }
+        state.tokenCalls += 1;
+        return tokens[Math.min(tokenCall++, tokens.length - 1)];
+      },
+      reload: async () => {
+        state.reloads += 1;
+        tokens.push('fresh-token');
+      },
+    };
+    return page;
+  }
+
+  const ALIVE = { __body: { isAnonymous: false } };
+  const ANON = { __body: { isAnonymous: true } };
+
+  it('token present + alive → returns the token', async () => {
+    const page = makePage({ tokens: ['tok-1'], csrfResults: [ALIVE] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 50 }), 'tok-1');
+    assert.equal(page.state.reloads, 0);
+    assert.equal(page.state.csrfCalls, 1);
+  });
+
+  it('token present + anonymous (server rejected) → null, no reload', async () => {
+    const page = makePage({ tokens: ['tok-1'], csrfResults: [ANON] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 50 }), null);
+    assert.equal(page.state.reloads, 0);
+  });
+
+  it('token absent + alive cookie session → reload, then the minted token', async () => {
+    const page = makePage({ tokens: [null], csrfResults: [ALIVE] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 50 }), 'fresh-token');
+    assert.equal(page.state.reloads, 1);
+  });
+
+  it('token absent + anonymous → null, no reload', async () => {
+    const page = makePage({ tokens: [null], csrfResults: [ANON] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 50 }), null);
+    assert.equal(page.state.reloads, 0);
+  });
+
+  it('token present + inconclusive check ({ok:false}) → presence fallback, no reload', async () => {
+    const page = makePage({ tokens: ['tok-1'], csrfResults: [{ ok: false }] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 50 }), 'tok-1');
+    assert.equal(page.state.reloads, 0);
+  });
+
+  it('token present, inconclusive then anonymous → null (the explicit rejection wins)', async () => {
+    const page = makePage({ tokens: ['tok-1'], csrfResults: [{ ok: false }, ANON] });
+    assert.equal(await probeAuthToken(page, { timeoutMs: 1200 }), null);
+    assert.equal(page.state.reloads, 0);
+    assert.equal(page.state.csrfCalls, 2);
+  });
+});
+
+describe('gapiInPage auth errors', () => {
+  const makeSession = (result) => ({ evaluate: async () => result });
+
+  it('401 → HolstAuthError with status 401 and the body attached', async () => {
+    const session = makeSession({ __status: 401, __body: { error: 'token expired' } });
+    await assert.rejects(
+      () => gapiInPage(session, '/gapi/current_user'),
+      (e) => {
+        assert.ok(isAuthError(e), 'must be a HolstAuthError');
+        assert.ok(e instanceof HolstAuthError);
+        assert.equal(e.status, 401);
+        assert.deepEqual(e.body, { error: 'token expired' });
+        assert.match(e.message, /Holst API 401/);
+        return true;
+      }
+    );
+  });
+
+  it('401 with a long text body is clipped to 300 chars in the message', async () => {
+    const session = makeSession({ __status: 401, __body: 'x'.repeat(400) });
+    await assert.rejects(
+      () => gapiInPage(session, '/gapi/current_user'),
+      (e) => {
+        assert.ok(isAuthError(e));
+        assert.ok(e.message.length < 400, `message should be clipped, got ${e.message.length}`);
+        assert.match(e.message, /Holst API 401/);
+        return true;
+      }
+    );
+  });
+
+  it('other 4xx/5xx stay plain Error (no retry)', async () => {
+    for (const status of [403, 500]) {
+      const session = makeSession({ __status: status, __body: 'nope' });
+      await assert.rejects(
+        () => gapiInPage(session, '/gapi/current_user'),
+        (e) => {
+          assert.equal(isAuthError(e), false, `${status} must not be an auth error`);
+          assert.ok(e instanceof Error);
+          assert.match(e.message, new RegExp(`Holst API ${status}`));
+          return true;
+        }
+      );
+    }
+  });
+
+  it('"no token in localStorage" __error → HolstAuthError (same message text)', async () => {
+    const message = "Holst is not authenticated: no token in localStorage['social-auth-store'].token";
+    const session = makeSession({ __error: message });
+    await assert.rejects(
+      () => gapiInPage(session, '/gapi/current_user'),
+      (e) => {
+        assert.ok(isAuthError(e));
+        assert.equal(e.message, message);
+        return true;
+      }
+    );
+  });
+
+  it('successful call updates getLastAuthOkAt()', async () => {
+    const before = getLastAuthOkAt();
+    const session = makeSession({ __status: 200, __body: { id: 'me' } });
+    assert.deepEqual(await gapiInPage(session, '/gapi/current_user'), { id: 'me' });
+    assert.ok(getLastAuthOkAt() >= before);
+    resetGapiCache(); // must not throw
+  });
+});
+
+describe('withAuthRetry', () => {
+  const isAuth = (e) => e instanceof HolstAuthError;
+
+  it('retries once on an auth error: fn called twice, onAuthFailure once', async () => {
+    let calls = 0;
+    let failures = 0;
+    const result = await withAuthRetry(
+      async () => {
+        calls += 1;
+        if (calls === 1) throw new HolstAuthError('Holst API 401: expired', { status: 401 });
+        return 'ok';
+      },
+      { isAuthError: isAuth, onAuthFailure: async () => { failures += 1; } }
+    );
+    assert.equal(result, 'ok');
+    assert.equal(calls, 2);
+    assert.equal(failures, 1);
+  });
+
+  it('rethrows after the retry budget is exhausted (exactly one recovery)', async () => {
+    let failures = 0;
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        withAuthRetry(
+          async () => {
+            calls += 1;
+            throw new HolstAuthError('still 401', { status: 401 });
+          },
+          { isAuthError: isAuth, onAuthFailure: async () => { failures += 1; } }
+        ),
+      /still 401/
+    );
+    assert.equal(calls, 2);
+    assert.equal(failures, 1);
+  });
+
+  it('non-auth errors are not retried', async () => {
+    let calls = 0;
+    let failures = 0;
+    await assert.rejects(
+      () =>
+        withAuthRetry(
+          async () => {
+            calls += 1;
+            throw new Error('boom');
+          },
+          { isAuthError: isAuth, onAuthFailure: async () => { failures += 1; } }
+        ),
+      /boom/
+    );
+    assert.equal(calls, 1);
+    assert.equal(failures, 0);
+  });
+});
+
+describe('BrowserManager auth lifecycle (fake context/page)', () => {
+  it('_settleAfterLogin never throws when waitForURL/waitForLoadState reject', async () => {
+    const page = {
+      waitForURL: async () => {
+        throw new Error('Timeout 10000ms exceeded');
+      },
+      waitForLoadState: async () => {
+        throw new Error('Timeout 10000ms exceeded');
+      },
+      evaluate: async () => ({ __body: { isAnonymous: false } }),
+    };
+    const manager = new BrowserManager();
+    await assert.doesNotReject(() => manager._settleAfterLogin(page));
+  });
+
+  it('_destroyContext resets _authVerified and closes the context', async () => {
+    const manager = new BrowserManager();
+    let closed = 0;
+    manager._context = { close: async () => { closed += 1; }, isClosed: () => false };
+    manager._authVerified = true;
+    await manager._destroyContext();
+    assert.equal(manager._authVerified, false, 'auth must be re-verified on the next launch');
+    assert.equal(manager._context, null);
+    assert.equal(closed, 1);
+  });
+
+  it('invalidateAuth resets the flag and destroys the context', async () => {
+    const manager = new BrowserManager();
+    let closed = 0;
+    manager._context = { close: async () => { closed += 1; } };
+    manager._authVerified = true;
+    await manager.invalidateAuth();
+    assert.equal(manager._authVerified, false);
+    assert.equal(manager._context, null);
+    assert.equal(closed, 1);
+  });
+
+  it('getStatus reports authVerified and the resolved userAgent', async () => {
+    const manager = new BrowserManager();
+    manager._authVerified = true;
+    const status = manager.getStatus();
+    assert.equal(status.authVerified, true);
+    // No launch has happened in this manager; the UA may be a cached resolved
+    // value from an earlier launch or null — but the key must be there.
+    assert.ok('userAgent' in status);
+    assert.ok('authVerified' in status);
+  });
+});
+
+describe('log() persistence', () => {
+  const ORIGINAL = process.env.HOLST_LOG_FILE; // 'off' — set by the module guard
+  let dir;
+
+  afterEach(() => {
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+      dir = null;
+    }
+    if (ORIGINAL === undefined) delete process.env.HOLST_LOG_FILE;
+    else process.env.HOLST_LOG_FILE = ORIGINAL;
+    resetLogCacheForTests();
+  });
+
+  it('writes to HOLST_LOG_FILE (creating parent dirs) and to stderr', () => {
+    dir = mkdtempSync(join(tmpdir(), 'holst-log-test-'));
+    const file = join(dir, 'logs', 'server.log');
+    process.env.HOLST_LOG_FILE = file;
+    resetLogCacheForTests();
+
+    const origError = console.error;
+    let stderrLine = null;
+    console.error = (line) => {
+      stderrLine = line;
+    };
+    try {
+      log('unit test line', { k: 1 });
+    } finally {
+      console.error = origError;
+    }
+
+    assert.match(stderrLine, /^\[holst-mcp\] \d{4}-\d{2}-\d{2}T/);
+    assert.match(stderrLine, / unit test line \{"k":1\}$/);
+    const fileText = readFileSync(file, 'utf8');
+    assert.match(fileText, /\[holst-mcp\] .* unit test line \{"k":1\}\n/);
+  });
+
+  it('writes nothing to the file when HOLST_LOG_FILE disables it (off/0/false/no, case-insensitive)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'holst-log-test-'));
+    const file = join(dir, 'server.log');
+    for (const value of ['off', 'OFF', '0', 'false', 'NO']) {
+      process.env.HOLST_LOG_FILE = value;
+      resetLogCacheForTests();
+      log('should not land in a file', { v: value });
+      assert.equal(existsSync(file), false, `value=${value}`);
+    }
+  });
+
+  it('survives unserializable (circular) fields and logs the fallback marker', () => {
+    dir = mkdtempSync(join(tmpdir(), 'holst-log-test-'));
+    const file = join(dir, 'server.log');
+    process.env.HOLST_LOG_FILE = file;
+    resetLogCacheForTests();
+
+    const circular = { a: 1 };
+    circular.self = circular;
+
+    const origError = console.error;
+    let stderrLine = null;
+    console.error = (line) => {
+      stderrLine = line;
+    };
+    try {
+      assert.doesNotThrow(() => log('circular fields', circular));
+    } finally {
+      console.error = origError;
+    }
+
+    assert.ok(stderrLine.endsWith('circular fields "[unserializable fields]"'));
+    assert.match(readFileSync(file, 'utf8'), /\[unserializable fields\]/);
   });
 });

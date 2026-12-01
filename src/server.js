@@ -15,7 +15,14 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
+import { buildReference, buildUsageDoc } from './reference.js';
+import { withAuthRetry } from './logic.js';
+import { browserManager } from './cdp.js';
+import { log } from './log.js';
 import {
+  isAuthError,
+  getLastAuthOkAt,
+  resetGapiCache,
   listBoards,
   getBoardContent,
   getBoardSummary,
@@ -40,7 +47,6 @@ import {
   screenshotBoard,
   doctor,
 } from './holst.js';
-import { buildReference, buildUsageDoc } from './reference.js';
 import {
   classifyTool,
   checkWriteAllowed,
@@ -703,7 +709,7 @@ async function listTools() {
   return { tools: TOOLS };
 }
 
-async function callTool(req) {
+async function callToolImpl(req) {
   const { name, arguments: args = {} } = req.params;
   try {
     if (classifyTool(name) === 'write') {
@@ -829,6 +835,52 @@ async function callTool(req) {
     return {
       content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
     };
+  } catch (e) {
+    // Auth failures are handled one level up (single retry with a fresh
+    // session probe); everything else is surfaced to the client here.
+    if (isAuthError(e)) throw e;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `Error: ${sanitizeError(e)}` }],
+    };
+  }
+}
+
+/** Safe body rendering for the auth log: strings clipped, objects JSONed. */
+function serializeErrorBody(body) {
+  if (typeof body === 'string') return body.slice(0, 300);
+  try {
+    return JSON.stringify(body)?.slice(0, 300) ?? '[unserializable body]';
+  } catch {
+    return '[unserializable body]';
+  }
+}
+
+/**
+ * CallTool dispatcher with ONE automatic recovery from a server-side session
+ * rejection: on HolstAuthError — log it, destroy the browser context, clear
+ * the gapi cache, then retry once; the retry re-enters getSession →
+ * _launchAuthenticated → the real probe (login window when the server says
+ * anonymous). A second failure (and every non-auth error) surfaces to the
+ * client exactly like any other tool error.
+ */
+async function callTool(req) {
+  try {
+    return await withAuthRetry(() => callToolImpl(req), {
+      isAuthError,
+      onAuthFailure: async (error) => {
+        const lastOk = getLastAuthOkAt();
+        log('[auth] server rejected the session', {
+          status: error.status,
+          body: error.body != null ? serializeErrorBody(error.body) : undefined,
+          hoursSinceLastOk: lastOk
+            ? Number(((Date.now() - lastOk) / 3_600_000).toFixed(2))
+            : null,
+        });
+        await browserManager.invalidateAuth();
+        resetGapiCache();
+      },
+    });
   } catch (e) {
     return {
       isError: true,

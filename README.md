@@ -168,6 +168,8 @@ Register with an MCP client:
 | `HOLST_BROWSER_USER_DATA_DIR` | `/tmp/holst-mcp-browser-profile` | Persistent Chromium profile where cookies/localStorage/SSO are stored. |
 | `HOLST_BROWSER_TIMEOUT_MS` | `180000` | Timeout for waiting on login and board loading. |
 | `HOLST_BROWSER_EXECUTABLE_PATH` | not set | Optional path to Chrome/Chromium/Yandex Browser. |
+| `HOLST_BROWSER_USER_AGENT` | derived from the bundled Chromium | Override the browser User-Agent. By default every launch (headed login window and headless work) presents the same Chrome UA, so the server keeps recognizing the device that logged in. |
+| `HOLST_LOG_FILE` | `~/.holst-mcp/server.log` | Server log file in addition to stderr. `off`/`0`/`false`/`no` disables the file. |
 | `HOLST_POOL_SIZE` | `2` | Board pages pooled per board in one browser context (LRU, idle TTL). |
 | `HOLST_POOL_TTL_MS` | `120000` | Idle TTL for a pooled board page before eviction. |
 | `HOLST_GAPI_CACHE_TTL_MS` | `60000` | TTL of the Node-side cache for `/gapi/*` GET reads (`whoami`, `list_boards`). |
@@ -274,6 +276,10 @@ non-local data (the local Yjs already has the changes, but the server hasn't con
 ### Authorization
 
 Holst uses a Bearer token in the `Authorization` header. The token lives in `localStorage['social-auth-store'].token`. The MCP server does not store passwords and does not accept the token via env: it makes `/gapi/*` requests inside the page, where localStorage is already available.
+
+The session persists across server restarts (cookies + localStorage in the persistent profile). The server validates the session for real on every browser launch: a found token is checked against `/gapi/csrf_token` (`isAnonymous`), so a token the server has rejected no longer counts as logged in. Holst binds the login to the device derived from the User-Agent, so every launch — the headed login window and headless work alike — presents the same Chrome UA built from the bundled Chromium (`HOLST_BROWSER_USER_AGENT` overrides); otherwise headless Chromium would send `HeadlessChrome/…` and the server would reject the session after ~24 h.
+
+If a tool hits a server-side 401 mid-session, the server logs `[auth] server rejected the session` (see `HOLST_LOG_FILE`), tears the browser down, clears its caches and retries the tool exactly once — the fresh launch probe detects the anonymous session and re-opens the login window automatically. If the retry fails too, the error is returned to the client as usual.
 
 ## Tools — details
 
@@ -533,7 +539,9 @@ the board or ending the session. Safe to call with no pending changes.
 | `Playwright is not installed` | npm dependencies are not installed | `npm install` |
 | `Chromium is not installed for Playwright` | The Playwright browser hasn't been downloaded | `npx playwright install chromium` |
 | `no token in localStorage` | The user is not logged in | Log in in the opened Chromium and retry the tool |
-| `Holst API 401` | The session has expired or the user logged out | Open the profile and log in again |
+| `Holst API 401` | The session has expired or the server rejected the device | The server retries once and re-opens the login window automatically; if it still fails, open the profile and log in again |
+| `session rejected by server` (log file) | `/gapi/csrf_token` reports the session anonymous | Same as above — one login in the opened window fixes it |
+| Where are server events logged | stderr only is hard to keep | `HOLST_LOG_FILE` (default `~/.holst-mcp/server.log`; disable with `off`) — launches, login-window events, session rejections |
 | `did not expose window.ds.yPersistence.yDoc.share` | The board didn't load, no access, or wrong URL | Check `HOLST_BASE_URL`, access to the board, and retry |
 | `JS exception: TypeError: e.toJSON is not a function` | A plain object was written instead of a Y.Map | Check schema compatibility in `src/holst.js` |
 

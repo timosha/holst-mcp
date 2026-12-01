@@ -170,6 +170,8 @@ chmod +x bin/open-holst-browser.sh
 | `HOLST_BROWSER_USER_DATA_DIR` | `/tmp/holst-mcp-browser-profile` | Persistent-профиль Chromium, где сохраняются cookies/localStorage/SSO. |
 | `HOLST_BROWSER_TIMEOUT_MS` | `180000` | Таймаут ожидания логина и загрузки доски. |
 | `HOLST_BROWSER_EXECUTABLE_PATH` | не задан | Опциональный путь к Chrome/Chromium/Yandex Browser. |
+| `HOLST_BROWSER_USER_AGENT` | берётся из bundled Chromium | Переопределить User-Agent браузера. По умолчанию каждый запуск (видимое окно логина и headless-работа) представляет одинаковый Chrome-UA, чтобы сервер продолжал узнавать устройство, на котором логинились. |
+| `HOLST_LOG_FILE` | `~/.holst-mcp/server.log` | Файл журнала сервера в дополнение к stderr. `off`/`0`/`false`/`no` отключает файл. |
 | `HOLST_POOL_SIZE` | `2` | Страницы досок пулятся по доске в одном контексте браузера (LRU, idle TTL). |
 | `HOLST_POOL_TTL_MS` | `120000` | Idle-TTL страницы доски в пуле до выселения. |
 | `HOLST_GAPI_CACHE_TTL_MS` | `60000` | TTL Node-кэша для GET-чтений `/gapi/*` (`whoami`, `list_boards`). |
@@ -276,6 +278,10 @@ Write-тулзы не ждут подтверждения синхронизац
 ### Авторизация
 
 Holst использует Bearer-токен в `Authorization` header. Токен лежит в `localStorage['social-auth-store'].token`. MCP не хранит пароль и не принимает токен через env: он выполняет запросы `/gapi/*` внутри страницы, где localStorage уже доступен.
+
+Сессия переживает перезапуски сервера (cookies + localStorage в persistent-профиле). Сервер проверяет сессию по-настоящему при каждом запуске браузера: найденный токен сверяется с `/gapi/csrf_token` (`isAnonymous`), так что отклонённый сервером токен больше не считается логином. Holst привязывает логин к устройству, вычисленному из User-Agent, поэтому каждый запуск — и видимое окно логина, и headless-работа — представляет одинаковый Chrome-UA, собранный из bundled Chromium (`HOLST_BROWSER_USER_AGENT` переопределяет); иначе headless Chromium отправлял бы `HeadlessChrome/…`, и сервер отклонял сессию через ~24 часа.
+
+Если тулза получает серверный 401, сервер пишет в журнал `[auth] server rejected the session` (см. `HOLST_LOG_FILE`), уничтожает контекст браузера, чистит кэши и повторяет вызов ровно один раз — свежий launch-проб обнаружит анонимную сессию и автоматически снова откроет окно логина. Если повтор тоже падает, ошибка возвращается клиенту как обычно.
 
 ## Тулзы — детали
 
@@ -537,7 +543,9 @@ Y.Text из строки и заменяет старый документ), н�
 | `Playwright is not installed` | Не установлены npm-зависимости | `npm install` |
 | `Chromium is not installed for Playwright` | Не скачан браузер Playwright | `npx playwright install chromium` |
 | `no token in localStorage` | Пользователь не залогинен | Войти в открывшемся Chromium и повторить тулзу |
-| `Holst API 401` | Сессия протухла или пользователь разлогинен | Открыть профиль и войти заново |
+| `Holst API 401` | Сессия протухла или сервер отклонил устройство | Сервер сам повторяет вызов один раз и снова открывает окно логина; если не помогло — открыть профиль и войти заново |
+| `session rejected by server` (в журнале) | `/gapi/csrf_token` считает сессию анонимной | То же, что выше — один логин в открывшемся окне чинит |
+| Куда пишутся события сервера | stderr сам по себе не сохраняется | `HOLST_LOG_FILE` (по умолчанию `~/.holst-mcp/server.log`; отключается `off`) — запуски, окно логина, отклонения сессии |
 | `did not expose window.ds.yPersistence.yDoc.share` | Доска не загрузилась, нет доступа или неверный URL | Проверить `HOLST_BASE_URL`, доступ к доске и повторить |
 | `JS exception: TypeError: e.toJSON is not a function` | Записали plain object вместо Y.Map | Проверить совместимость схемы в `src/holst.js` |
 

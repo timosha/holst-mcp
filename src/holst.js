@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { browserManager } from './cdp.js';
+import { browserManager, checkSessionAlive } from './cdp.js';
 import { getHolstConfig } from './config.js';
 import { getPolicy } from './policy.js';
 import {
@@ -24,6 +24,9 @@ const boardCache = createBoardCache();
 
 const gapiCache = createGapiCache(getHolstConfig().gapiCacheTtlMs);
 let gapiLastTokenHash = null;
+// Timestamp of the last successful authenticated /gapi response — lets the
+// server layer report how long the session had been working when it dies.
+let gapiLastAuthOkAt = 0;
 
 /**
  * Snippet injected into page eval strings to provide a unified API for board object
@@ -933,10 +936,35 @@ async function verifyAndHealDocs(session, targets) {
 }
 
 /**
+ * Typed auth failure: the session exists locally but the server rejected it
+ * (HTTP 401, or the "not authenticated" localStorage guard). The server layer
+ * retries exactly once: invalidate the browser context, clear the gapi cache,
+ * and re-enter the launch flow whose real probe re-opens the login window.
+ */
+export class HolstAuthError extends Error {
+  constructor(message, { status, body } = {}) {
+    super(message);
+    this.name = 'HolstAuthError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export function isAuthError(e) {
+  return e instanceof HolstAuthError;
+}
+
+const NOT_AUTHENTICATED_RE = /not authenticated|no token in localStorage/;
+
+function clipBody(body) {
+  return typeof body === 'string' ? body.slice(0, 300) : JSON.stringify(body).slice(0, 300);
+}
+
+/**
  * Eval inside the page: extract auth token from localStorage and run an authenticated fetch
  * against an /gapi/* endpoint. Returns parsed JSON or text.
  */
-async function gapiInPage(session, url) {
+export async function gapiInPage(session, url) {
   const expr = `(async () => {
     let auth = {};
     try {
@@ -953,8 +981,17 @@ async function gapiInPage(session, url) {
     return { __status: r.status, __body: body };
   })()`;
   const v = await session.evaluate(expr, { awaitPromise: true });
-  if (v && v.__error) throw new Error(v.__error);
-  if (v && v.__status >= 400) throw new Error(`Holst API ${v.__status}: ${typeof v.__body === 'string' ? v.__body.slice(0, 200) : JSON.stringify(v.__body).slice(0, 300)}`);
+  if (v && v.__error) {
+    if (NOT_AUTHENTICATED_RE.test(v.__error)) throw new HolstAuthError(v.__error);
+    throw new Error(v.__error);
+  }
+  if (v && v.__status === 401) {
+    throw new HolstAuthError(`Holst API 401: ${clipBody(v.__body)}`, { status: 401, body: v.__body });
+  }
+  if (v && v.__status >= 400) {
+    throw new Error(`Holst API ${v.__status}: ${typeof v.__body === 'string' ? v.__body.slice(0, 200) : JSON.stringify(v.__body).slice(0, 300)}`);
+  }
+  gapiLastAuthOkAt = Date.now();
   return v?.__body;
 }
 
@@ -972,8 +1009,22 @@ async function gapiTokenHashInPage(session) {  const v = await session.evaluate(
       }
     })()`
   );
-  if (v && v.__error) throw new Error(v.__error);
+  if (v && v.__error) {
+    if (NOT_AUTHENTICATED_RE.test(v.__error)) throw new HolstAuthError(v.__error);
+    throw new Error(v.__error);
+  }
   return v.__hash;
+}
+
+/** ms timestamp of the last successful authenticated /gapi response (0 = never). */
+export function getLastAuthOkAt() {
+  return gapiLastAuthOkAt;
+}
+
+/** Clear the gapi GET cache and the remembered token hash (after a relogin). */
+export function resetGapiCache() {
+  gapiCache.clear();
+  gapiLastTokenHash = null;
 }
 
 async function cachedGapiGet(session, url) {
@@ -3935,6 +3986,7 @@ const DOCTOR_RECOMMENDATIONS = {
   config: 'fix HOLST_* env vars',
   profile: 'close other browser windows using this profile / remove stale SingletonLock',
   auth: 'login required: run with visible window or use bin/open-holst-browser.sh',
+  session: 'server rejected this device session — log in again in the Holst window',
   native: 'app bundle changed — legacy write path in effect',
   gapi: 'check network/HOLST_BASE_URL',
   board: 'board may not exist or is not shared with this account',
@@ -3945,7 +3997,7 @@ const DOCTOR_RECOMMENDATIONS = {
 const DOCTOR_AUTH_PROBE = `(() => {
   try {
     const auth = JSON.parse(localStorage.getItem('social-auth-store') || '{}');
-    return { __doctorAuth: { token: Boolean(auth.token) } };
+    return { __doctorAuth: { token: Boolean(auth.token) }, __doctorUa: String(navigator.userAgent) };
   } catch (e) {
     return { __doctorAuth: { token: false } };
   }
@@ -4022,7 +4074,10 @@ function doctorDetail(e) {
  *             running context legitimately holds the lock)
  *   browser — context / page-pool status (informational: the context launches
  *             on demand, so "not launched yet" is healthy)
- *   auth    — token presence in localStorage['social-auth-store']
+ *   auth    — token presence in localStorage['social-auth-store'] + the real
+ *             server-side session state (/gapi/csrf_token isAnonymous) and
+ *             the UA the page reports
+ *   session — the current device entry from /gapi/session/list
  *   native  — objectsService.update availability (native write path)
  *   gapi    — /gapi/current_user reachability (cache bypass)
  *   board   — (boardId only) yDoc share gate + object count
@@ -4104,13 +4159,47 @@ export async function doctor(boardId) {
     try {
       const probe = await session.evaluate(DOCTOR_AUTH_PROBE);
       const tokenPresent = Boolean(probe?.__doctorAuth?.token);
+      let aliveText = 'server session check failed';
+      let alive = false;
+      try {
+        const status = await checkSessionAlive(session);
+        alive = Boolean(status.ok && status.alive);
+        aliveText = status.ok
+          ? status.alive
+            ? 'server session alive (isAnonymous=false)'
+            : 'server session ANONYMOUS (isAnonymous=true)'
+          : 'server session check failed';
+      } catch {
+        // keep the default text — the auth probe already ran
+      }
+      const ua = typeof probe?.__doctorUa === 'string' ? probe.__doctorUa : 'unknown UA';
       checks.push({
         name: 'auth',
-        pass: tokenPresent,
-        detail: tokenPresent ? 'token present' : 'no token (login required)',
+        pass: tokenPresent && alive,
+        detail: `${tokenPresent ? 'token present' : 'no token (login required)'}; ${aliveText}; UA: ${ua}`,
       });
     } catch (e) {
       checks.push({ name: 'auth', pass: false, detail: doctorDetail(e) });
+    }
+
+    try {
+      const sessions = await gapiInPage(session, '/gapi/session/list');
+      const current = Array.isArray(sessions) ? sessions.find((s) => s && s.isCurrent === true) : null;
+      if (!current) {
+        checks.push({ name: 'session', pass: false, detail: 'no isCurrent entry in /gapi/session/list' });
+      } else {
+        const loc = current.location || {};
+        checks.push({
+          name: 'session',
+          pass: true,
+          detail:
+            `device: ${current.deviceName ?? 'unknown'} / ${current.deviceOS ?? 'unknown'}; ` +
+            `location: ${loc.city ?? 'unknown'}, ${loc.country ?? 'unknown'}; ` +
+            `start: ${current.startTime ?? 'unknown'}; lastActive: ${current.lastActiveAt ?? 'unknown'}`,
+        });
+      }
+    } catch (e) {
+      checks.push({ name: 'session', pass: false, detail: doctorDetail(e) });
     }
 
     if (boardId == null || boardId === '') {

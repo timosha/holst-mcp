@@ -188,7 +188,7 @@ Bulk delete — up to 200 ids per call; recommended over a loop of `holst_delete
 ### `holst_doctor`
 First-call diagnostic.
 - Input: `{}` or `{ boardId }` (optional — adds a board-readiness check: yDoc share + object count).
-- Returns: `{ ok, checks: [{ name, pass, detail }], verdict: healthy | degraded, recommendation }`. Checks config (HOLST_* env + policy), Chromium profile (SingletonLock), browser context / page pool, auth, native write path, /gapi reachability. Never throws.
+- Returns: `{ ok, checks: [{ name, pass, detail }], verdict: healthy | degraded, recommendation }`. Checks config (HOLST_* env + policy), Chromium profile (SingletonLock), browser context / page pool, auth (token presence + server-side session state via `/gapi/csrf_token` + the page's reported UA), the current device session (`/gapi/session/list`), native write path, /gapi reachability. Never throws.
 
 ### `holst_reference`
 Markdown lookup handbook — color palette, object types, limits, timings, the HOLST_* env table, fonts, workflow tips.

@@ -439,3 +439,31 @@ export function searchInBoardContent(content, query) {
   }
   return matches;
 }
+
+// ---------------------------------------------------------------------------
+// Auth retry
+// ---------------------------------------------------------------------------
+
+/**
+ * Run `fn` and retry once per retry budget when it throws an auth error:
+ * `onAuthFailure(err)` runs before each retry (invalidate the browser
+ * context, clear caches). Non-auth errors and exhausted budgets rethrow
+ * unchanged. Pure — both collaborators are injected.
+ *
+ * @param {() => Promise<any>} fn
+ * @param {{ isAuthError: (e: unknown) => boolean, onAuthFailure: (e: unknown) => Promise<any>,
+ *           retries?: number }} opts
+ * @returns {Promise<any>} whatever `fn` resolves with
+ */
+export async function withAuthRetry(fn, { isAuthError, onAuthFailure, retries = 1 } = {}) {
+  let attempts = retries + 1;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (attempts <= 1 || !isAuthError || !isAuthError(error)) throw error;
+      attempts -= 1;
+      await onAuthFailure(error);
+    }
+  }
+}

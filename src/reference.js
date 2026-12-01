@@ -76,6 +76,16 @@ const ENV_ROWS = [
     'Фоновый режим; false/0 оставляет окно видимым на всю сессию (отладка).',
   ],
   [
+    'HOLST_BROWSER_USER_AGENT',
+    'не задан (UA bundled Chromium)',
+    'Переопределить User-Agent браузера. По умолчанию headed и headless запуски представляют одинаковый Chrome-UA (сессия Holst привязана к устройству из UA).',
+  ],
+  [
+    'HOLST_LOG_FILE',
+    '~/.holst-mcp/server.log',
+    'Файл журнала сервера в дополнение к stderr; off/0/false/no отключает запись в файл.',
+  ],
+  [
     'HOLST_POOL_SIZE',
     '2',
     'Сколько страниц досок пулится в одном контексте браузера (LRU).',

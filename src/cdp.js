@@ -9,11 +9,16 @@ import { mkdirSync, readFileSync, readlinkSync, unlinkSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { getHolstConfig, buildHolstUrl } from './config.js';
+import { log } from './log.js';
 
 const DEFAULT_VIEWPORT = { width: 1400, height: 900 };
 const IDLE_TIMEOUT_MS = 300_000; // 5 minutes
 const AUTH_PROBE_TIMEOUT_MS = 10_000;
 const PROBE_INTERVAL_MS = 1_000;
+const LOGIN_SETTLE_TIMEOUT_MS = 10_000;
+const FALLBACK_CHROMIUM_VERSION = '120.0.0.0';
+const SESSION_CHECK_FETCH_TIMEOUT_MS = 8_000; // in-page fetch abort
+const SESSION_CHECK_TIMEOUT_MS = 10_000; // Node-side race around page.evaluate
 
 // ---------------------------------------------------------------------------
 // Profile lock (in-process mutex via promise chain) — used to serialise
@@ -102,6 +107,78 @@ export function clearStaleSingletonLocks(userDataDir) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Browser identity — Holst binds the login session to the device derived from
+// the User-Agent, so headed (login) and headless (work) launches must present
+// the SAME Chrome UA. Playwright would otherwise send HeadlessChrome/… (and
+// Sec-CH-UA "HeadlessChrome") for headless runs, and the server rejects the
+// session after ~24h. An explicit userAgent makes Playwright synthesize the
+// matching Sec-CH-UA client hints.
+// ---------------------------------------------------------------------------
+
+/** Chrome UA for macOS with the given Chromium version (pure). */
+export function formatUserAgent(version) {
+  return (
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+    `(KHTML, like Gecko) Chrome/${version} Safari/537.36`
+  );
+}
+
+/** First CFBundleShortVersionString value in a macOS Info.plist (pure). */
+export function parseChromiumVersionFromPlist(plistText) {
+  const match = String(plistText || '').match(
+    /<key>CFBundleShortVersionString<\/key>\s*<string>(\d+(?:\.\d+)+)<\/string>/
+  );
+  return match ? match[1] : null;
+}
+
+function readChromiumVersionFromBundle(executablePath) {
+  // macOS: <…>/Chromium.app/Contents/MacOS/Chromium → sibling Contents/Info.plist
+  const marker = '/Contents/MacOS/';
+  const idx = String(executablePath).lastIndexOf(marker);
+  if (idx === -1) return null;
+  const plist = readFileSync(join(executablePath.slice(0, idx), 'Contents', 'Info.plist'), 'utf8');
+  return parseChromiumVersionFromPlist(plist);
+}
+
+// The derived UA is cached per process; HOLST_BROWSER_USER_AGENT is honored
+// verbatim on every call (cheap, and keeps tests deterministic).
+let cachedUserAgent = null;
+
+/**
+ * The User-Agent every launch must present. `HOLST_BROWSER_USER_AGENT`
+ * overrides verbatim; otherwise the version comes from the bundled Chromium's
+ * app-bundle Info.plist (macOS) with a hardcoded fallback. Never throws.
+ */
+export async function resolveBrowserUserAgent() {
+  const override = process.env.HOLST_BROWSER_USER_AGENT;
+  if (override && override.trim()) return override;
+  if (cachedUserAgent) return cachedUserAgent;
+  let version = null;
+  try {
+    const config = getHolstConfig();
+    const executablePath =
+      config.browserExecutablePath || (await import('playwright')).chromium.executablePath();
+    version = readChromiumVersionFromBundle(executablePath);
+  } catch {
+    version = null; // any failure (no bundle, unreadable plist) → fallback
+  }
+  cachedUserAgent = formatUserAgent(version || FALLBACK_CHROMIUM_VERSION);
+  return cachedUserAgent;
+}
+
+/** launchPersistentContext options (pure; exported for tests). */
+export function buildLaunchOptions(config, { headless, userAgent } = {}) {
+  return {
+    headless: headless ?? config.browserHeadless ?? false,
+    executablePath: config.browserExecutablePath,
+    viewport: DEFAULT_VIEWPORT,
+    ignoreDefaultArgs: ['--enable-automation'],
+    args: ['--disable-blink-features=AutomationControlled'],
+    userAgent,
+  };
+}
+
 async function createContext(config, { headless } = {}) {
   let playwright;
   try {
@@ -110,14 +187,14 @@ async function createContext(config, { headless } = {}) {
     throw new Error(`Playwright is not installed. Run: npm install\nOriginal error: ${error.message}`);
   }
 
+  const userAgent = await resolveBrowserUserAgent();
   try {
-    return await playwright.chromium.launchPersistentContext(config.browserUserDataDir, {
-      headless: headless ?? config.browserHeadless ?? false,
-      executablePath: config.browserExecutablePath,
-      viewport: DEFAULT_VIEWPORT,
-      ignoreDefaultArgs: ['--enable-automation'],
-      args: ['--disable-blink-features=AutomationControlled'],
-    });
+    const context = await playwright.chromium.launchPersistentContext(
+      config.browserUserDataDir,
+      buildLaunchOptions(config, { headless, userAgent })
+    );
+    log('browser launched', { headless: headless ?? config.browserHeadless ?? false, userAgent });
+    return context;
   } catch (error) {
     throw new Error(explainPlaywrightLaunchError(error));
   }
@@ -158,14 +235,98 @@ async function readAuthToken(page) {
   }
 }
 
-// Short probe: does the profile already hold a Holst session?
-async function probeAuthToken(page, { timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
+// In-page session check against /gapi/csrf_token. `ok: false` means the check
+// itself failed (network, navigation, timeout) — that must never be read as
+// "logged out"; only `ok && !alive` is a server-side rejection. The in-page
+// fetch aborts after SESSION_CHECK_FETCH_TIMEOUT_MS and the Node side races
+// page.evaluate against `timeoutMs` (a hung page must not hang the probe).
+export async function checkSessionAlive(page, { timeoutMs = SESSION_CHECK_TIMEOUT_MS } = {}) {
+  let timer = null;
+  try {
+    const v = await Promise.race([
+      page.evaluate(`(async () => {
+        try {
+          const r = await fetch(${JSON.stringify(buildHolstUrl('/gapi/csrf_token'))}, {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(${SESSION_CHECK_FETCH_TIMEOUT_MS}),
+          });
+          return { __body: await r.json() };
+        } catch (e) {
+          return { __fetchError: String((e && e.message) || e) };
+        }
+      })()`),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ __timeout: true }), timeoutMs);
+      }),
+    ]);
+    if (!v || v.__timeout || v.__fetchError || !v.__body || typeof v.__body !== 'object') {
+      return { ok: false };
+    }
+    return { ok: true, alive: v.__body.isAnonymous === false };
+  } catch {
+    return { ok: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// Short probe: does the profile hold a LIVE Holst session? Token presence is
+// not enough — the server can have rejected the session (isAnonymous) — so a
+// found token is verified against /gapi/csrf_token. An INCONCLUSIVE check
+// (network error, destroyed JS context, timeout) is never treated as "logged
+// out": it falls back to token presence. The page is reloaded only when NO
+// token was seen while the cookie session is alive (the SPA mints a token
+// from the cookie session on load).
+export async function probeAuthToken(page, { timeoutMs = AUTH_PROBE_TIMEOUT_MS } = {}) {
   const deadline = Date.now() + timeoutMs;
+  let seenToken = null;
   while (Date.now() < deadline) {
     const token = await readAuthToken(page);
-    if (token) return token;
-    await sleep(PROBE_INTERVAL_MS);
+    if (token) {
+      seenToken = token;
+      const status = await checkSessionAlive(page);
+      if (status.ok && status.alive) return token;
+      if (status.ok && !status.alive) {
+        log('session rejected by server', { reason: 'csrf_token reports isAnonymous=true' });
+        return null;
+      }
+      // inconclusive — keep polling; presence wins at the terminal check
+    }
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await sleep(Math.min(PROBE_INTERVAL_MS, remaining));
   }
+  const status = await checkSessionAlive(page);
+  if (status.ok && status.alive) {
+    try {
+      await page.reload({ waitUntil: 'load' });
+    } catch {
+      // reload failures are fine — the poll below still reads the token store
+    }
+    // The SPA needs a moment after the reload to mint the token; poll with a
+    // small grace past the deadline.
+    const settleDeadline = Date.now() + PROBE_INTERVAL_MS * 3;
+    while (Date.now() < settleDeadline) {
+      const token = await readAuthToken(page);
+      if (token) {
+        const recheck = await checkSessionAlive(page);
+        if (recheck.ok && recheck.alive) return token;
+        if (recheck.ok && !recheck.alive) {
+          log('session rejected by server', { reason: 'csrf_token reports isAnonymous=true after reload' });
+          return null;
+        }
+        return token; // inconclusive → presence fallback
+      }
+      const remaining = settleDeadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(PROBE_INTERVAL_MS, remaining));
+    }
+    return null;
+  }
+  // The check itself failed (network hiccup, destroyed JS context): a token
+  // we HAVE SEEN is kept — presence beats nothing and a login window must
+  // not open on a flaky check. A session the server explicitly reported
+  // anonymous is rejected.
+  if (!status.ok && seenToken) return seenToken;
   return null;
 }
 
@@ -560,13 +721,16 @@ export class BrowserManager {
       this._page = await openFreshPage(this._context, url, config.browserTimeoutMs);
       this._currentUrl = url;
 
-      if (this._authVerified || (await probeAuthToken(this._page))) {
+      // Real session check on EVERY launch (token presence is not enough —
+      // the server may have rejected the session since the last launch).
+      const token = await probeAuthToken(this._page);
+      if (token) {
         this._authVerified = true;
         return;
       }
 
       // === Login dance: visible window, bounded wait, auto-close. ===
-      console.error('[holst-mcp] no Holst session found — opening a login window; please log in');
+      log('no Holst session found — opening a login window; please log in');
       await this._destroyContext();
       clearStaleSingletonLocks(config.browserUserDataDir);
 
@@ -585,6 +749,7 @@ export class BrowserManager {
           this._page = await openFreshPage(loginContext, url, config.browserTimeoutMs);
           this._currentUrl = url;
           await waitForAuthToken(this._page, config.browserLoginWaitMs, () => closeReason);
+          await this._settleAfterLogin(this._page);
         } catch (error) {
           // A manual close during page load surfaces as a raw Playwright
           // error before the poll loop ever runs — translate it.
@@ -612,7 +777,7 @@ export class BrowserManager {
         );
       }
 
-      console.error('[holst-mcp] authenticated — login window closed, resuming headless');
+      log('authenticated — login window closed, resuming headless');
       this._authVerified = true;
     } catch (error) {
       // Never leave a live browser behind with no idle timer when the
@@ -622,6 +787,29 @@ export class BrowserManager {
     } finally {
       releaseLock();
     }
+  }
+
+  /**
+   * After the interactive login token appears, give the SPA time to leave the
+   * /login route and finish its network activity, then re-check the session
+   * server-side before the login window is torn down. All best-effort and
+   * bounded ≲ 20s total: every step swallows its errors.
+   */
+  async _settleAfterLogin(page) {
+    try {
+      await page.waitForURL((url) => !/\/login(\/|\?|$)/.test(String(url)), {
+        timeout: LOGIN_SETTLE_TIMEOUT_MS,
+      });
+    } catch {
+      // still on /login or the redirect never happened — proceed anyway
+    }
+    try {
+      await page.waitForLoadState('networkidle', { timeout: LOGIN_SETTLE_TIMEOUT_MS });
+    } catch {
+      // the SPA keeps long-lived connections open
+    }
+    const status = await checkSessionAlive(page);
+    log('login settle check', status.ok ? { ok: true, alive: status.alive } : { ok: false });
   }
 
   // -- internal: lifecycle / idle ------------------------------------------
@@ -669,11 +857,23 @@ export class BrowserManager {
     this._context = null;
     this._page = null;
     this._currentUrl = null;
-    // Keep _authVerified true — the persistent profile retains the session,
-    // so we don't need to wait for auth again on relaunch.
+    // Auth is re-verified on the next launch: the persistent profile may
+    // still hold the session, but the server can have rejected it (headless
+    // UA drift, ~24h expiry) — the real probe decides, not this flag.
+    this._authVerified = false;
     if (ctx) {
       await ctx.close().catch(() => {});
     }
+  }
+
+  /**
+   * Drop the browser context and the auth-verified flag: the next getSession()
+   * relaunches and re-runs the real session probe (login window when the
+   * server reports the session anonymous).
+   */
+  async invalidateAuth() {
+    this._authVerified = false;
+    await this._destroyContext();
   }
 
   _markBroken(error, entry) {
@@ -705,7 +905,13 @@ export class BrowserManager {
       !!this._context && !(typeof this._context.isClosed === 'function' && this._context.isClosed());
     const poolKeys = [];
     for (const entry of this._pool.values()) poolKeys.push(entry.key);
-    return { contextAlive, poolKeys, poolSizes: poolKeys.length };
+    return {
+      contextAlive,
+      poolKeys,
+      poolSizes: poolKeys.length,
+      authVerified: this._authVerified,
+      userAgent: cachedUserAgent,
+    };
   }
 
   // -- internal: process cleanup ------------------------------------------

@@ -64,13 +64,13 @@ Coordinates are absolute board pixels; origin is top-left, +x right, +y down. Th
 
 ## First-run and auth
 
-The first call to any tool launches a visible Chromium with the persistent profile at `HOLST_BROWSER_USER_DATA_DIR` (default `/tmp/holst-mcp-browser-profile`). The user logs into Holst once in that window; the session persists across runs. If a tool returns `no token in localStorage` or `Holst API 401`, the session expired — tell the user to log in again in the opened window and retry. Only one process may use a given profile dir at a time.
+The first call to any tool launches a visible Chromium with the persistent profile at `HOLST_BROWSER_USER_DATA_DIR` (default `/tmp/holst-mcp-browser-profile`). The user logs into Holst once in that window; the session persists across runs. The server validates the session for real on every launch (`/gapi/csrf_token` — a token the server has rejected no longer counts as logged in) and presents the same Chrome UA in headed and headless modes, so Holst keeps recognizing the device (override: `HOLST_BROWSER_USER_AGENT`). If a tool hits `Holst API 401`, the server automatically tears the browser down and retries the call exactly once — the fresh launch probe detects the dead session and re-opens the login window; no action is needed beyond logging in when it appears. Server events are persisted to `HOLST_LOG_FILE` (default `~/.holst-mcp/server.log`; `off` disables). Only one process may use a given profile dir at a time.
 
 ## Failure signs and what they mean
 
 Start with `holst_doctor` (never throws; checks config, browser, profile, auth, write path, and — with a `boardId` — board readiness; returns a verdict and a recommendation).
 
-- `no token in localStorage` / `Holst API 401` → session expired; user must re-login in the Chromium window.
+- `no token in localStorage` / `Holst API 401` → the server retries once automatically (context teardown → fresh launch probe → login window). If it still fails, ask the user to log in when the window opens; check `HOLST_LOG_FILE` (default `~/.holst-mcp/server.log`) for `session rejected by server`.
 - `did not expose window.ds.yPersistence.yDoc/share` → board didn't load (wrong `HOLST_BASE_URL`, no access, bad boardId). Verify the ID and the user's access.
 - `synced: false` from `holst_flush_board` → 5 s timeout; report and consider retrying the flush.
 - `object not found` on update/move/delete → a concurrent editor removed it; re-read and reconcile.

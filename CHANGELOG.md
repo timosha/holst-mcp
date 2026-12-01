@@ -4,6 +4,74 @@ All notable changes to the Holst MCP server are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-01
+
+### Fixed
+- **Headless launches no longer kill the Holst session after ~24 h (RCA:
+  device drift via User-Agent).** Holst binds a login to the device derived
+  from the User-Agent: the login happened in a headed window (UA
+  `Chrome/…`) while every later headless launch presented Playwright's
+  native `HeadlessChrome/…` (and `Sec-CH-UA: "HeadlessChrome"`), because
+  Playwright does not rewrite the UA when no `userAgent` option is given —
+  the server then rejected the session within a day. Both launch modes now
+  send the SAME explicit Chrome UA built from the bundled Chromium's version
+  (read from its app-bundle `Info.plist` on macOS, `120.0.0.0` fallback;
+  `HOLST_BROWSER_USER_AGENT` overrides verbatim). An explicit UA makes
+  Playwright synthesize the matching `Sec-CH-UA` client hints, so the very
+  first headless page load already looks like the device that logged in.
+
+### Added
+- **Real session validation instead of token presence.** The launch probe
+  (`probeAuthToken`) now verifies a found token against
+  `/gapi/csrf_token` (`isAnonymous`): a token the server has rejected no
+  longer counts as authenticated. When the cookie session is alive but the
+  token store is empty (the SPA mints a fresh token from the cookie session
+  on load), the probe reloads the page once and polls again. Network
+  failures and timeouts during the check are inconclusive, never "logged
+  out": an inconclusive check falls back to token presence, so a network
+  hiccup can no longer force a visible login window (or the misleading
+  "token is missing after relaunch" error); only an explicit
+  `isAnonymous=true` from the server rejects the session. The
+  probe runs on EVERY launch — the sticky `_authVerified` short-circuit is
+  gone (a 401 inside a long-lived process used to never re-open the login
+  window). After the interactive login the window is no longer closed
+  instantly: the server waits (best-effort, ≤ 20 s) for the SPA to leave
+  `/login` and settle, re-checks the session server-side, and only then
+  resumes headless (`_settleAfterLogin`).
+- **One automatic recovery from a server-side 401.** `/gapi` failures now
+  throw a typed `HolstAuthError` (message keeps `Holst API 401: <body ≤ 300
+  chars>`; the "not authenticated / no token in localStorage" guard is typed
+  too; other 4xx/5xx stay plain errors). The tool dispatcher catches it
+  once per call: logs `[auth] server rejected the session` with
+  `status`/`body`/`hoursSinceLastOk`, destroys the browser context
+  (`BrowserManager.invalidateAuth()`), clears the gapi cache, and retries
+  the tool exactly once — the retry re-enters the launch flow, whose real
+  probe detects the anonymous session and re-opens the login window
+  automatically. A second failure surfaces to the client like any tool
+  error. Non-auth errors are never retried.
+- **Persistent log file.** Every `[holst-mcp]` stderr line is also appended
+  to `HOLST_LOG_FILE` (default `~/.holst-mcp/server.log`; `off`/`0`/`false`/
+  `no` disables; parent dirs are created; the sink can never crash the
+  server). Launches carry structured events: `browser launched {headless,
+  userAgent}`, `no Holst session found — opening a login window`,
+  `login settle check {ok, alive}`, `session rejected by server {reason}`,
+  `authenticated — login window closed, resuming headless`.
+- **`holst_doctor` checks the session, not just the token.** The `auth`
+  check now passes only when the token is present AND `/gapi/csrf_token`
+  says the session is alive, and its detail reports the server-side state
+  plus the page's `navigator.userAgent`. A new `session` check reads
+  `/gapi/session/list` and shows the current device entry (deviceName,
+  deviceOS, location, startTime, lastActiveAt). `BrowserManager.getStatus()`
+  additionally reports `authVerified` and the resolved `userAgent`. Doctor
+  still never throws.
+
+### Documented
+- README (en+ru), INSTALL.md and the bundled skill: the session model
+  (persists across restarts; validated via `/gapi/csrf_token`; one
+  automatic login-window recovery on server-side rejection), the new env
+  vars (`HOLST_BROWSER_USER_AGENT`, `HOLST_LOG_FILE`) and log-based
+  troubleshooting.
+
 ## [0.19.1] - 2026-11-28
 
 ### Fixed
